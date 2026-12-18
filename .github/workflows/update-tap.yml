@@ -17,14 +17,19 @@
 #   checkpoint in front of even creating the branch, so a compromised
 #   workflow cannot get a branch up without someone saying yes first.
 #
-# Credentials: one, HOMEBREW_TAP_TOKEN. A fine-grained token scoped to
-# justsrc/homebrew-tap with contents:write and pull_requests:write. It does
-# all three tap operations: the clone, the push of the bump branch, and the
-# PR creation. GITHUB_TOKEN cannot cross repositories, which is why a token
-# is needed at all; the token cannot reach any repository other than the tap.
+# Credentials: the mpv-builder-bot GitHub App. This workflow mints a
+# short-lived installation token scoped to justsrc/homebrew-tap with
+# contents:write and pull_requests:write (see
+# .github/actions/homebrew-tap-token) and that token does all three tap
+# operations: the clone, the push of the bump branch, and the PR creation.
+# Commits and the PR are authored by the app bot, not a personal account.
+# GITHUB_TOKEN cannot cross repositories, which is why the app token is
+# needed at all; the token cannot reach any repository other than the tap.
 #
-# One credential covers all three operations, so there is one secret to
-# provision and one to rotate.
+# The app's client ID is the HOMEBREW_TAP_APP_CLIENT_ID repository
+# variable; its private key is the HOMEBREW_TAP_APP_PRIVATE_KEY secret
+# declared below. There is no long-lived PAT to rotate: the previous
+# fine-grained HOMEBREW_TAP_TOKEN was revoked when this replaced it.
 #
 # The token CAN write the tap's main directly. What stops it is the tap
 # repo's own ruleset, which requires changes to land as a pull request. See
@@ -42,7 +47,7 @@ on:
     # Declared so release.yml's named secrets map validates: an undeclared
     # secret name fails a workflow_call at startup, with zero jobs and no logs.
     secrets:
-      HOMEBREW_TAP_TOKEN:
+      HOMEBREW_TAP_APP_PRIVATE_KEY:
         required: true
   # For manual re-syncs: after a broken tap or a failed automatic sync.
   workflow_dispatch:
@@ -90,11 +95,21 @@ jobs:
             echo "version=${tag#v}"
           } >> "$GITHUB_OUTPUT"
 
-      # The tap is cloned over https with the token. One credential covers the
-      # clone, the push and the PR.
+      # The tap is cloned over https with a short-lived app token. A fresh
+      # token is minted again before the push below, so the one-hour
+      # installation-token lifetime cannot expire during the brew
+      # verification steps in between.
+      - name: Mint Homebrew tap bot token
+        id: tap-token
+        uses: ./.github/actions/homebrew-tap-token
+        with:
+          client-id: ${{ vars.HOMEBREW_TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          tap-repo: justsrc/homebrew-tap
+
       - name: Check out the tap
         env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ steps.tap-token.outputs.token }}
         run: |
           # env passage, not direct expansion: a secret expression must never
           # sit inside run: text.
@@ -159,6 +174,14 @@ jobs:
 
           brew uninstall tethernet tethernet-cli
 
+      - name: Mint Homebrew tap bot token for the push
+        id: tap-token-write
+        uses: ./.github/actions/homebrew-tap-token
+        with:
+          client-id: ${{ vars.HOMEBREW_TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          tap-repo: justsrc/homebrew-tap
+
       # A branch and a pull request, never a push to main. The tap is what
       # users install from, so its contents get a human read before they
       # reach anybody's machine.
@@ -169,16 +192,18 @@ jobs:
           TAP_TAG: ${{ inputs.tag }}
           TAP_VERSION: ${{ steps.src.outputs.version }}
           TAP_BRANCH: bump-tethernet-${{ inputs.tag }}
+          TAP_BOT_NAME: ${{ steps.tap-token-write.outputs.bot-name }}
+          TAP_BOT_EMAIL: ${{ steps.tap-token-write.outputs.bot-email }}
           # The credential helper reads the token from the environment when
           # git asks for it, so it is passed as GH_TOKEN and never as part of
           # a command line. This workflow's own GITHUB_TOKEN cannot write to
           # the tap, so it must not shadow the tap token here.
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ steps.tap-token-write.outputs.token }}
         run: |
           # env passage, not direct expansion: a secret expression must never
           # sit inside run: text.
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "${TAP_BOT_NAME}"
+          git config user.email "${TAP_BOT_EMAIL}"
           if git diff --quiet; then
             # Already at this version. Say so and, crucially, tell the next
             # step not to open a PR: without this output the PR step would
@@ -202,7 +227,7 @@ jobs:
           # and would land in the CI log if the push failed.
           #
           # `gh auth git-credential` serves GH_TOKEN from the environment, and
-          # GH_TOKEN outranks GITHUB_TOKEN, so the push uses the tap token
+          # GH_TOKEN outranks GITHUB_TOKEN, so the push uses the app bot token
           # rather than this workflow's own GITHUB_TOKEN. The empty
           # credential.helper resets any helper inherited from the runner's
           # global config, so the only helper in play is the one below.
@@ -228,7 +253,7 @@ jobs:
           TAP_TAG: ${{ inputs.tag }}
           TAP_VERSION: ${{ steps.src.outputs.version }}
           TAP_BRANCH: bump-tethernet-${{ inputs.tag }}
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ steps.tap-token-write.outputs.token }}
         run: |
           # env passage, not direct expansion: a secret expression must never
           # sit inside run: text.
