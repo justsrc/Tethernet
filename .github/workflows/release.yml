@@ -188,9 +188,13 @@ jobs:
     # Narrow mapping instead of secrets: inherit: the callee needs exactly
     # one secret, and the caller's remaining secrets stay out of its scope.
     #
-    # HOMEBREW_TAP_TOKEN is the fine-grained token scoped to
-    # justsrc/homebrew-tap (contents:write for the branch push,
-    # pull_requests:write for the PR). Declared in the callee's
-    # workflow_call secrets block, so the name validates at startup.
+    # HOMEBREW_TAP_APP_PRIVATE_KEY is the mpv-builder-bot GitHub App
+    # private key. The callee mints short-lived installation tokens
+    # scoped to justsrc/homebrew-tap (contents:write for the branch push,
+    # pull_requests:write for the PR) and authors both as the app bot.
+    # The app's client ID is the HOMEBREW_TAP_APP_CLIENT_ID repository
+    # variable, which reusable workflows inherit from the caller.
+    # Declared in the callee's workflow_call secrets block, so the name
+    # validates at startup.
     secrets:
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      HOMEBREW_TAP_APP_PRIVATE_KEY: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}

@@ -1,0 +1,89 @@
+name: Homebrew tap bot token
+description: >-
+  Mint a short-lived GitHub App token for the Homebrew tap and resolve the
+  bot identity to author commits with. Outputs are empty when the app
+  credentials are not configured, so callers can skip the tap update.
+
+inputs:
+  client-id:
+    description: GitHub App client ID (repository variable HOMEBREW_TAP_APP_CLIENT_ID)
+    required: false
+    default: ""
+  private-key:
+    description: GitHub App private key PEM (secret HOMEBREW_TAP_APP_PRIVATE_KEY)
+    required: false
+    default: ""
+  tap-repo:
+    description: Tap repository as owner/repo. Defaults to justsrc/homebrew-tap.
+    required: false
+    default: ""
+
+outputs:
+  token:
+    description: GitHub App installation token scoped to the tap repository
+    value: ${{ steps.app-token.outputs.token }}
+  bot-name:
+    description: Commit author name, e.g. mpv-builder-bot[bot]
+    value: ${{ steps.bot.outputs.name }}
+  bot-email:
+    description: Commit author email linked to the app bot user
+    value: ${{ steps.bot.outputs.email }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      env:
+        CLIENT_ID: ${{ inputs.client-id }}
+        PRIVATE_KEY: ${{ inputs.private-key }}
+        TAP_REPO: ${{ inputs.tap-repo }}
+      run: |
+        enabled=false
+        if [[ -n "${CLIENT_ID}" && -n "${PRIVATE_KEY}" ]]; then
+          enabled=true
+        fi
+        tap_repo="${TAP_REPO:-justsrc/homebrew-tap}"
+        owner="${tap_repo%%/*}"
+        repository="${tap_repo##*/}"
+        if [[ "${owner}" == "${repository}" ]]; then
+          owner="${GITHUB_REPOSITORY_OWNER}"
+        fi
+        {
+          printf 'enabled=%s\n' "$enabled"
+          printf 'owner=%s\n' "$owner"
+          printf 'repository=%s\n' "$repository"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Mint GitHub App token
+      id: app-token
+      if: steps.resolve.outputs.enabled == 'true'
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        owner: ${{ steps.resolve.outputs.owner }}
+        repositories: ${{ steps.resolve.outputs.repository }}
+        permission-contents: write
+        permission-pull-requests: write
+
+    - name: Get GitHub App bot user ID
+      id: bot-user
+      if: steps.resolve.outputs.enabled == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+      run: echo "user-id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)" >> "$GITHUB_OUTPUT"
+
+    - id: bot
+      if: steps.resolve.outputs.enabled == 'true'
+      shell: bash
+      env:
+        APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        BOT_USER_ID: ${{ steps.bot-user.outputs.user-id }}
+      run: |
+        {
+          printf 'name=%s[bot]\n' "$APP_SLUG"
+          printf 'email=%s+%s[bot]@users.noreply.github.com\n' "$BOT_USER_ID" "$APP_SLUG"
+        } >> "$GITHUB_OUTPUT"
