@@ -1,424 +1,241 @@
-# Tethernet Design Document
+# Tethernet design document
 
-This document explains **why it is designed this way**. For field offsets and
-constants, see [RNDIS-PROTOCOL.md](RNDIS-PROTOCOL.md); for measured numbers,
-see [BENCHMARKS.md](BENCHMARKS.md); for verified environment facts and pitfalls,
-see [../AGENTS.md](../AGENTS.md).
-
----
+This document explains why Tethernet is structured the way it is. For wire-format offsets and constants, see [RNDIS-PROTOCOL.md](RNDIS-PROTOCOL.md). For verified environment facts and pitfalls, see [../AGENTS.md](../AGENTS.md).
 
 ## 1. Problem and approach
 
-The macOS kernel **has no** RNDIS driver. This is not speculation -- every
-`IOKitPersonalities` entry of every CDC-family kext under
-`/System/Library/Extensions` was inspected:
+The macOS kernel ships no RNDIS driver. Every `IOKitPersonalities` entry across CDC-family kexts in `/System/Library/Extensions` misses RNDIS:
 
-| kext personality | match condition |
-|---|---|
-| `AppleUSBACMControl0` | class 2, subclass 2, protocol **0** |
-| `AppleUSBACMControl1` | class 2, subclass 2, protocol **1** |
-| `AppleUSBECMControl` | class 2, subclass **6** |
-| `AppleUSBNCMControl` | class 2, subclass **13** |
-| `AppleUSBWCMControl` | class 2, subclass **8** |
+| Kext personality | Match condition |
+| --- | --- |
+| `AppleUSBACMControl0` | Class 2, subclass 2, protocol 0 |
+| `AppleUSBACMControl1` | Class 2, subclass 2, protocol 1 |
+| `AppleUSBECMControl` | Class 2, subclass 6 |
+| `AppleUSBNCMControl` | Class 2, subclass 13 |
+| `AppleUSBWCMControl` | Class 2, subclass 8 |
 
-RNDIS communication-class interfaces are `{0x02, 0x02, 0xFF}` -- the protocol
-is neither 0 nor 1, so **no personality matches**; the `{0xE0, 0x01, 0x03}`
-variant commonly used by Android does not even have a personality for class
-`0xE0`.
+Standard RNDIS communication interfaces use `{0x02, 0x02, 0xFF}`, so neither protocol 0 nor protocol 1 matches. The `{0xE0, 0x01, 0x03}` wireless-class variant common on Android phones has no `0xE0` personality at all.
 
-That leaves four ways to make an RNDIS device work on macOS:
+Four options exist on macOS:
 
-| Approach | Pure userspace? | Requirement | Semantic level | Verdict |
-|---|---|---|---|---|
-| kext / NKE | no | kext signing entitlement granted by Apple, or SIP disabled | L2 | Effectively infeasible on Apple Silicon |
-| `NEPacketTunnelProvider` | yes | paid developer account + entitlement + app bundle | **L3** | Must implement ARP/ND/DHCP ourselves |
-| `utun` | yes | root | **L3** | Same, and we must strip and add Ethernet headers ourselves |
-| **`feth` + BPF** | yes | root | **L2** | chosen by this project |
+| Approach | Pure user space | Requirement | Semantic level | Verdict |
+| --- | --- | --- | --- | --- |
+| Kernel extension | No | Apple kext signing entitlement or disabled SIP | L2 | Infeasible on Apple Silicon under Full Security |
+| `NEPacketTunnelProvider` | Yes | Paid developer account, entitlement, app bundle | L3 | Requires implementing ARP, ND, and DHCP in user space |
+| `utun` | Yes | Root | L3 | Same L3 protocol burden, plus Ethernet header stripping |
+| `feth` plus BPF | Yes | Root | L2 | Chosen by Tethernet |
 
-The decisive reason for `feth` + BPF is **semantic-level match**: RNDIS is
-natively L2 (it carries full Ethernet frames), and `feth` + BPF is the only
-path that can send and receive **raw Ethernet frames** in both directions from
-pure userspace. This lets the phone-side DHCP server and ARP broadcasts reach
-the host IP stack directly, so we do not need to implement ARP proxying,
-neighbor discovery, or a DHCP client -- those three are the real complexity of
-an L3 approach.
+Tethernet uses `feth` and BPF because RNDIS carries raw L2 Ethernet frames. Passing raw Ethernet frames between USB and `feth` lets the device DHCP server and ARP broadcasts reach the macOS IP stack directly, so Tethernet needs no user-space ARP proxy, IPv6 neighbor discovery handler, or DHCP client.
 
-Costs: root is required (for `feth` creation and `/dev/bpf*`), one extra mbuf
-copy per direction, and TX has a "whole frame <= MTU + 18" length limit.
-
----
+The trade-offs are root privileges to create `feth` interfaces and open `/dev/bpf*`, one extra `mbuf` copy per direction, and the Darwin `bpfwrite` frame limit of `MTU + 18` bytes.
 
 ## 2. Overall architecture
 
-```
-        +------------------------ macOS kernel ------------------------+
-        |  IP stack / routing / DHCP client                           |
-        |       |                                                     |
-        |       v                                                     |
-        |  +---------+   if_fake peer pair   +---------+              |
-        |  |  feth0  | <------------------> |  feth1  |              |
-        |  | (system |                      | (driver |              |
-        |  |  side)  |                      |  side)  |              |
-        |  +---------+                      +----+----+              |
-        |   IP/routing configured               | BPF (a single      |
-        |   MAC = address reported by device    | descriptor for     |
-        |                                       | send and receive)  |
-        +---------------------------------------+---------------------+
-                                                |
-        +---------------------------------------+---------------------+
-        |  Tethernet (userspace)                v                     |
-        |  +---------- core::Bridge (3 data-path threads) ---------+  |
-        |  |  RX: bulk IN callback -> FrameRing -> batched BPF write|  |
-        |  |  TX: batched BPF read -> RNDIS aggregation -> bulk OUT |  |
-        |  +----------------------+-------------------------------+  |
-        |  +------ rndis::StateMachine (control thread) ----------+   |
-        |  |  INITIALIZE / QUERY / SET / KEEPALIVE / RESET /      |   |
-        |  |  HALT / INDICATE_STATUS                              |   |
-        |  +----------------------+-------------------------------+   |
-        |  +------ usb::Device / DataChannel --------------------+   |
-        |  |  control channel (EP0 class requests) + interrupt IN |   |
-        |  |  notification; async bulk IN/OUT transfer pool       |   |
-        |  +----------------------+-------------------------------+   |
-        +-------------------------+-----------------------------------+
-                                  | USB
-                             +----+------+
-                             | RNDIS dev |
-                             +-----------+
+```text
++-------------------------------- macOS kernel --------------------------------+
+|  IP stack / routing / DHCP client                                            |
+|       |                                                                      |
+|       v                                                                      |
+|  +---------+   if_fake peer pair   +---------+                               |
+|  |  feth0  | <-------------------> |  feth1  |                               |
+|  | (system |                       | (driver |                               |
+|  |  side)  |                       |  side)  |                               |
+|  +---------+                       +----+----+                               |
+|   IP and routing                        | BPF, single descriptor             |
+|   MAC = device permanent address        | for both receive and send          |
++-----------------------------------------+------------------------------------+
+                                          |
++-----------------------------------------+------------------------------------+
+|  Tethernet (user space)                 v                                    |
+|  +--------- core::Bridge, 3 data-path threads ----------------------------+  |
+|  |  RX: bulk IN callback -> FrameRing -> batched BPF write                |  |
+|  |  TX: batched BPF read -> RNDIS aggregation -> async bulk OUT           |  |
+|  +----------------------------------+-------------------------------------+  |
+|  +----- rndis::StateMachine, Runtime control thread ----------------------+  |
+|  |  INITIALIZE / QUERY / SET / KEEPALIVE / RESET / HALT / INDICATE_STATUS |  |
+|  +----------------------------------+-------------------------------------+  |
+|  +----- usb::Device and DataChannel --------------------------------------+  |
+|  |  control channel (EP0) + interrupt IN; async bulk IN/OUT transfer pool |  |
+|  +----------------------------------+-------------------------------------+  |
++-------------------------------------+----------------------------------------+
+                                      | USB
+                                 +----+-------+
+                                 | RNDIS dev  |
+                                 +------------+
 ```
 
 ### Modules and dependency direction
 
-Dependencies are **strictly one-way**; reverse edges and cycles are forbidden:
+Dependencies flow strictly in one direction without reverse edges or cycles:
 
+```text
+tn_common  <- errors, logging, byte order, lock-free queues, statistics, QoS
+   ^
+tn_rndis   <- common; wire format and state machine, pure logic with no I/O
+tn_net     <- common; feth lifetime and BPF link
+tn_usb     <- common, rndis; libusb wrapper
+   ^
+tn_core    <- all of the above; data-path bridge and runtime orchestration
+   ^
+tethernet-cli <- core; command-line executable
+tn_capi       <- core; extern "C" boundary packaged into libtethernet.dylib
+   ^
+gui/          <- libtethernet.dylib; SwiftUI app and privileged LaunchDaemon
 ```
-tn_common  <- (no dependencies)  errors, logging, byte order, lock-free queue, statistics, thread QoS
-   ^
-tn_rndis   <- common            RNDIS wire format + state machine (**pure logic, no I/O**)
-tn_net     <- common            feth lifetime + BPF link
-tn_usb     <- common, rndis     libusb wrapper (rndis is used only for protocol constants)
-   ^
-tn_core    <- all of the above  data-path bridge + runtime orchestration
-   ^
-tethernet  <- core              command line
-```
 
-**`tn_rndis` not touching I/O is a deliberate constraint.** It lets the entire
-RNDIS implementation (including the state machine) be fully unit-tested on a
-machine with neither a USB device nor root -- and this project's development
-machine is exactly such a machine. For that reason the `ControlChannel`
-interface lives in the `rndis` layer (it describes RNDIS protocol semantics, not
-USB semantics) and is implemented by `tn_usb`.
+Keeping `tn_rndis` free of real I/O lets tests exercise the entire RNDIS encoder, decoder, and state machine offline without a USB device or root privileges. For that reason `ControlChannel` lives in `tn_rndis` and `tn_usb` implements it.
 
----
+## 3. Data-flow semantics
 
-## 3. Data-flow semantics (the most important point, and the easiest to get wrong)
+Confirmed against the XNU `feth_output_common()` implementation:
 
-Confirmed against the xnu `feth_output_common()` source:
+| Event | On `feth0`, system side | On `feth1`, driver side |
+| --- | --- | --- |
+| Host IP stack sends a frame from `feth0` | Output tap | Input tap, delivered as input |
+| Tethernet calls `write()` on `feth1` BPF | Delivered as input to IP stack | Output tap |
 
-| Event | on feth0 | on feth1 |
-|---|---|---|
-| the host IP stack sends a frame from feth0 | **OUT** tap | **IN** tap, and enters as input |
-| we `write()` a frame to feth1's BPF | enters the IP stack as **input** | **OUT** tap |
+Two rules follow from this symmetry:
 
-This yields two conclusions:
-
-1. **BPF only needs to attach to feth1 (the driver side); a single descriptor
-   handles both receive and send.**
-2. **`BIOCSSEESENT = 0` must be set** (-> `bd_direction = BPF_D_IN`). It
-   filters out exactly the frames we `write` ourselves (they are in the OUT
-   direction on feth1). Without it a loopback forms and every frame we write is
-   immediately read back by ourselves.
-
----
+1. BPF only needs to attach to `feth1`. One descriptor handles both receiving host TX traffic and transmitting device RX traffic.
+2. `BIOCSSEESENT` must be set to `0`, which configures `BPF_D_IN` capture direction. That filters out frames Tethernet itself wrote to `feth1` and prevents an immediate packet loop.
 
 ## 4. Concurrency model
 
-Three data-path threads, plus libusb's own IOKit runloop thread and the state
-machine's control thread. This machine has 4 performance cores and 6 efficiency
-cores; three hot threads plus the libusb runloop exactly fill the performance
-cluster without oversubscribing it.
+Data movement uses three dedicated threads alongside the `libusb` IOKit runloop thread and `Runtime`'s control thread. Hot threads request `USER_INTERACTIVE` QoS so macOS schedules them on performance cores without oversubscribing them.
 
 | Thread | Responsibility | Blocking point | QoS |
-|---|---|---|---|
-| `usb-event` | `libusb_handle_events`, runs all transfer callbacks | event pipe | USER_INTERACTIVE |
-| `rx-inject` | batch-pull frames from `FrameRing` -> batched BPF `write` | spin then yield when the queue is empty | USER_INTERACTIVE |
-| `tx-extract` | blocking BPF `read` -> RNDIS aggregation -> async bulk OUT | BPF `read()` | USER_INTERACTIVE |
-| `rndis-ctl` | state-machine `Poll()`: keep-alive + drain indications | `sleep` | USER_INITIATED |
+| --- | --- | --- | --- |
+| `usb-event` | Runs `libusb_handle_events` and all transfer callbacks | Event pipe | `USER_INTERACTIVE` |
+| `rx-inject` | Pulls batches from `FrameRing` and executes batched BPF writes | Short spin then yield when empty | `USER_INTERACTIVE` |
+| `tx-extract` | Blocks on BPF `read()`, aggregates RNDIS packets, submits async bulk OUT | BPF `read()` | `USER_INTERACTIVE` |
+| `rndis-ctl` | Owned by `Runtime`; runs startup, `Poll()`, keep-alive, and teardown | Condition variable wait | `USER_INITIATED` |
 
-### Why RX must be split into two threads
+### Why receive splits across two threads
 
-libusb's transfer callback holds `ctx->event_waiters_lock`; doing blocking I/O
-inside the callback would stall **every thread waiting on a synchronous
-transfer** (including the state-machine thread that runs the control channel).
-BPF `write()` is a system call (about 700 ns and up). So the callback only does
-"split RNDIS packets + memcpy into the lock-free queue + resubmit immediately";
-the actual write-out is handed to the injection thread.
+`libusb` transfer callbacks run while holding `ctx->event_waiters_lock`. Performing a blocking BPF `write()` syscall inside a callback stalls every thread waiting on synchronous `libusb` transfers, including `rndis-ctl`. Instead, the bulk IN callback decodes RNDIS packet views, copies frames into `FrameRing`, and resubmits the USB transfer immediately while `rx-inject` performs the BPF write.
 
-### Why TX only needs one thread
+### Why transmit uses one thread
 
-BPF `read()` is itself blocking and auto-batching (with `BIOCIMMEDIATE=1` it
-wakes on every incoming packet and delivers all packets accumulated in the
-meantime in one go), while `SendFrames` submits **asynchronously** and does not
-block. "Read a batch -> submit a batch" in the same thread is the optimal
-shape; an extra thread would only add one more cross-core handoff.
+With `BIOCIMMEDIATE=1`, BPF `read()` wakes on arrival and returns every queued frame in one call, while `DataChannel::SendFrames` submits bulk OUT transfers asynchronously without blocking. Reading a batch and submitting a batch on the same thread avoids an extra cross-core queue handoff.
 
-### Why not merge the three into a single kqueue event loop
+### Why `kqueue` is not used for polling
 
-Measured in investigation: one empty `kevent()` on macOS (timeout={0,0}, no
-events) takes **13.4~13.7 us**, 20 times more expensive than a normal system
-call. At 25 kpps, probing alone would eat 34% of one core. **kqueue may only be
-used for genuine blocking waits, never for polling** -- and each of our three
-paths already has a natural blocking point, so merging them brings no benefit.
+Polling with a zero-timeout `kevent()` call on macOS costs several times more than a normal system call and consumes substantial CPU at high packet rates. Because each data-path thread already has a natural blocking operation, a `kqueue` loop adds overhead with no gain.
 
-### Why the control channel must have its own non-event thread
+### Why `Runtime` owns a separate control thread
 
-libusb's synchronous APIs (`libusb_control_transfer` /
-`libusb_interrupt_transfer`) start with
-`if (usbi_handling_events(ctx)) return LIBUSB_ERROR_BUSY;` -- this is a TLS
-check and always fails when called from the event thread (including from inside
-any transfer callback). So the state machine cannot live in the event loop; it
-must have its own thread. `main` gives it the main thread.
+Synchronous `libusb` calls such as `libusb_control_transfer` return `LIBUSB_ERROR_BUSY` when invoked from the `libusb` event thread. `Runtime::Start()` spawns `control_thread_` so startup handshakes, keep-alive polling, and graceful `HALT` shutdown run synchronously on a dedicated non-event thread without blocking the CLI main thread or GUI UI thread.
 
-### Why not use `THREAD_TIME_CONSTRAINT_POLICY`
+### Why `THREAD_TIME_CONSTRAINT_POLICY` is not used
 
-Its semantics are "guarantee `computation` CPU time every `period`", which fits
-strictly periodic audio-rendering threads. All three of our threads block for
-long stretches in `read()` / `write()` / `handle_events()`; setting TC would
-(a) clear the thread's QoS class and (b) get the thread demoted by the kernel
-when it overdraws `computation`. In addition, macOS has **no** CPU affinity API
-(`thread_affinity_policy` is effectively useless on Apple Silicon), so "pin to
-core" is not feasible and only priority tuning is possible.
-
----
+Real-time time-constraint scheduling targets strictly periodic renderers and resets normal QoS classes while demoting threads that overrun their computation budget. Because our data-path threads block unpredictably in I/O, standard `USER_INTERACTIVE` QoS is the appropriate mechanism. macOS provides no hard CPU core-pinning API on Apple Silicon, as `thread_affinity_policy` has no binding effect there.
 
 ## 5. Performance design
 
-For the full numbers, see [BENCHMARKS.md](BENCHMARKS.md). The core conclusion:
+The primary constraint of the data path is system calls per frame rather than CPU cycles. System calls on macOS carry high fixed overhead compared to frame copies and lock-free ring operations, so every design choice reduces syscalls and USB round trips per frame:
 
-> **The optimization target is system calls per frame, not CPU cycles.**
+| Optimization | Mechanism | Effect |
+| --- | --- | --- |
+| Batched BPF writes | `BIOCSBATCHWRITE` on macOS 14 and later, probed at runtime with per-frame fallback | One syscall per frame batch |
+| TX multi-packet aggregation | Packs multiple `PACKET_MSG` records into one bulk OUT transfer | One USB round trip per frame batch |
+| Large advertised `MaxTransferSize` | Requests 16 KiB by default in `INITIALIZE_MSG` | Lets compatible devices aggregate multiple frames per bulk IN |
+| Batch-published SPSC ring | `FrameRing::BeginBatchWrite` and `BeginBatchRead` emit one release store per batch | Amortizes cross-core cache-line bounces across the batch |
 
-The per-frame CPU cost totals about 70 ns (RNDIS encode ~15 + queue transfer
-~55 + statistics ~0.5), while one system call costs about 700 ns -- **a system
-call is 10 times the CPU cost**. System calls on macOS are 3-10 times more
-expensive than on Linux; this is the first constraint of the whole design.
+### Why receive copies once instead of zero-copy
 
-Four measures follow:
+RX performs one `memcpy` per frame from the USB DMA buffer into a `FrameRing` slot. Passing USB transfer buffers directly to `rx-inject` would block immediate transfer resubmission and require larger buffer pools plus cross-thread return tracking, while copying a 1514-byte Ethernet frame takes a fraction of one syscall.
 
-| Measure | Mechanism | Effect |
-|---|---|---|
-| RX batched writes | `BIOCSBATCHWRITE` (macOS 14+, probed at runtime, falls back to per-frame writes on failure) | one system call per batch of frames |
-| TX multi-packet aggregation | RNDIS allows one bulk OUT to carry multiple `PACKET_MSG`s | one USB round trip per batch of frames |
-| make the device aggregate too | report a large `MaxTransferSize` in `INITIALIZE_MSG` (16 KiB by default) | **the main lever for RX throughput** |
-| batch-publish queue | `FrameRing::BatchWrite/BatchRead`, one release store per batch | 1514-byte frames 2.4x faster, 64-byte frames 5.0x faster |
+Zero-copy on TX is not possible. `struct bpf_hdr` occupies 20 bytes on LP64 and `feth` reserves 32 bytes of `tx_headroom`, while an RNDIS `PACKET_MSG` header requires 44 bytes.
 
-### Why copy once, not zero-copy
+### Cache-line alignment
 
-The RX path does one memcpy per frame (USB buffer -> `FrameRing` slot).
-Zero-copy would require handing the USB transfer buffer to the downstream
-consumer, which means it cannot be resubmitted immediately; that would require
-far more buffers than "in-flight transfers" and a return mechanism -- but
-memcpy of 1514 bytes takes only 25-70 ns, 1/10 of a system call. **Pursuing
-zero-copy for it is the wrong optimization direction.**
+`sysctl hw.cachelinesize` reports 128 bytes on Apple Silicon, not 64 bytes. Aligning SPSC ring indices to 64 bytes leaves producer and consumer indices sharing a 128-byte cache line and keeps false sharing active.
 
-Zero-copy in the TX direction is **fundamentally impossible**: `struct bpf_hdr`
-is only 20 bytes while an RNDIS packet header needs 44, a 24-byte shortfall in
-headroom; feth's `tx_headroom` is 32 bytes, also not enough.
-
-### The cache line is 128 bytes
-
-`sysctl hw.cachelinesize` reports **128** (not the habitual 64). Aligning to 64
-would leave the producer and consumer indices on the same 128-byte cache line
-and false sharing would still be present.
-
-`std::hardware_destructive_interference_size` is **intentionally not used**: it
-does exist in Apple libc++ (in `<new>`), but reports **256**, not the actual
-128 -- using it would double every padding.
-
----
+[cache.h](../include/tethernet/common/cache.h) hardcodes `kCacheLineSize` to `128` instead of using `std::hardware_destructive_interference_size`. Apple `libc++` defines `std::hardware_destructive_interference_size` as `256` bytes in `<new>`, which doubles memory padding and triggers cross-translation-unit ABI warnings.
 
 ## 6. Error handling
 
 | Path | Mechanism | Rationale |
-|---|---|---|
-| initialization / control | `std::expected<T, Error>` | most failures are "expected environment conditions" (no device plugged in, no root, interface busy); the caller always has to handle them, so exceptions are the wrong tool |
-| **data hot path** | **return counts + atomic counters** | the `std::string` inside `Error` allocates heap memory, which is unacceptable at 25k-80k pps |
+| --- | --- | --- |
+| Initialization and control | `std::expected<T, Error>` | Startup failures reflect environment state such as missing devices or missing root; callers inspect errors explicitly without exceptions |
+| Data hot path | Return counts and atomic counters | `Error` stores a `std::string`, and heap allocation is unacceptable at tens of thousands of packets per second |
 
-`Error` carries a source domain (errno / libusb / RNDIS_STATUS / logical), and
-`ToString()` is responsible for translating "libusb returned -3" into
-`LIBUSB_ERROR_ACCESS(-3)`. `WithContext` can layer an outer reason to form an
-"outer: inner" chain -- that separator comes from `detail::ContextSeparator()`
-instead of being hard-coded in `error.h`, so the formatting stays consistent
-with the active message table.
+`Error` records a domain, either `Generic`, `Errno`, `LibUsb`, or `Rndis`, a numeric code, and human-readable context rendered by `ToString()`. `Error::WithContext` prepends outer context using `detail::ContextSeparator()` so formatted error chains match the active message table.
 
-The error messages themselves all come from the message table (see section 6b),
-not from string literals.
+RNDIS status code strings live solely in `StatusName` in `rndis/protocol.cc` to prevent duplicate lookup tables.
 
-**The RNDIS status-code-to-name mapping lives in exactly one place,
-`rndis/protocol.cc`** (a single source of truth); `tn_common` does not know
-RNDIS and only outputs the hexadecimal value, while the symbolic name is
-spliced into the context string by the rndis layer. (There used to be a second
-copy in `error.cc` with 5 wrong values; it has been removed.)
+### User-facing strings and multi-language plumbing
 
----
+User-facing text lives in [messages.def](../include/tethernet/common/messages.def) rather than inline string literals. An X-macro expansion builds both the `Msg` enum and the English lookup table from one source so missing entries fail to compile. English is the only shipped language today, while the `Language` enum, `TextIn`, `ParseLanguage`, `tn_set_language`, and XPC `setLanguage` plumbing remain in place so adding another language stays a bounded five-step change documented at the top of `messages.def`.
 
-## 6b. User-facing strings and the multi-language plumbing
+| Call site | Usage | Allocates |
+| --- | --- | --- |
+| `Tr(Msg::kFoo, args...)` | Formats strings with `std::vformat` semantics | Yes, returns `std::string` |
+| `Text(Msg::kFoo)` | Looks up unformatted `string_view` | No, `noexcept` |
+| `TETHERNET_INFO_TR(Msg::kFoo, ...)` | Leveled logging | Skipped when log level is disabled |
 
-User-facing text (errors, logs, help, status names) **is never written as a
-string literal**; it all lives in
-`include/tethernet/common/messages.def`. That file is an X-macro list expanded
-to generate the `Msg` enum and the English string table -- all from the same
-source, so **a message cannot be structurally missing from the table**. The
-project is currently English-only, but the multi-language plumbing (the
-`Language` enum, `TextIn`, `ParseLanguage`, the C ABI `tn_set_language`, the
-helper's `setLanguage` XPC method, and `L10n.apply`) is deliberately kept so
-that adding a language later stays a bounded change; the checklist for that
-change is at the top of `include/tethernet/common/messages.def`.
-
-| Access form | Use | Allocates? |
-|---|---|---|
-| `Tr(Msg::kFoo, args...)` | with arguments, same semantics as `std::format` | yes (returns `std::string`) |
-| `Text(Msg::kFoo)` | no arguments, returns `string_view` | no, `noexcept` |
-| `TETHERNET_INFO_TR(Msg::kFoo, ...)` etc. | logging | not evaluated when the level is off |
-
-**Why not gettext**: it would mean pulling in libintl, running msgfmt at build
-time, and looking up directories at runtime, in exchange for runtime failures of
-the "installed on another machine, cannot find `.mo`, so everything turns into
-English" kind. For a fixed set of a few hundred messages, a table compiled into
-the binary is the simplest choice.
-
-**Cost and mitigation**: format strings become runtime lookups, so
-`std::format`'s compile-time placeholder checks are gone (`Tr` goes through
-`vformat` internally). That guarantee is provided by
-`tests/test_common_i18n.cc` instead -- it walks the whole table and checks each
-message for well-formed placeholders, consistent argument indexing and types,
-contiguous indices, and that automatic and manual numbering are not mixed in the
-same string. A placeholder mistake fails `ctest -R common.i18n` immediately
-instead of rendering as a half-formed log line on a user's machine.
-
-`Tr()` is **forbidden on the data hot path**, for the same reason as `error.h`
-(it always allocates). Hot-path code that needs text may only use `Text()`.
-
-The language is decided by the host: the command line takes `--lang en` (and
-reads environment variables for defaults where applicable), and the GUI passes
-its choice through the C ABI `tn_set_language`. The GUI language menu offers
-"Follow system" and "English". This is a **single process-wide state**, not one
-per session -- logs and errors are produced from multiple threads, and making it
-thread-local would let a single session emit output in two different languages.
-
----
+Calling `Tr()` on the data hot path breaks the no-allocation rule, so hot-path code uses only `Text()`. Compiling the table into the binary avoids `gettext` and `.mo` path-resolution failures across standalone CLI and LaunchDaemon executables. Because runtime `std::vformat` bypasses compile-time format-string checking, `tests/test_common_i18n.cc` verifies placeholder well-formedness and index contiguity across every entry in `messages.def`.
 
 ## 7. Backpressure strategy
 
-| Location | What if full | Rationale |
-|---|---|---|
-| RX queue (USB -> BPF) | **drop and count** | the libusb callback cannot block (it holds a lock); dropping is the only option |
-| TX transfer pool (BPF -> USB) | **drop and count as backpressure** | waiting would let the BPF kernel buffer accumulate and eventually be dropped by the kernel -- drops that are **invisible** to operators. Dropping in userspace and counting makes the bottleneck visible. TCP will retransmit; UDP tolerates drops by design |
-| RX while paused | **do not drop**; frames already in the queue go through after resume | the link is only temporarily down; the frames are still valid |
-| TX while paused | **drop and count** | during an RNDIS soft reset the device drops all in-flight packets; buffering them would only waste memory |
+| Location | Behavior when full | Rationale |
+| --- | --- | --- |
+| RX queue from USB to BPF | Drop and increment counter | `libusb` callbacks hold internal locks and cannot block |
+| TX transfer pool from BPF to USB | Wait up to 50 ms via `WaitForSendCapacity`, then retry | Bulk OUT slots clear within microseconds while the 4 MiB BPF kernel buffer absorbs bursts; `BIOCGSTATS` reports any kernel drops visibly |
+| RX while paused | Pause drain without dropping queued frames | Link resets are transient; queued frames transmit once resumed |
+| TX while paused | Drop and increment counter | Devices discard in-flight packets during an RNDIS reset |
 
----
+## 8. Teardown order
 
-## 8. Teardown order (to avoid use-after-free)
+`libusb_close` unlinks pending transfers and clears `dev_handle` without running callbacks or freeing memory. Subsequent Darwin `USBInterfaceClose` aborts can still invoke `darwin_async_io_callback` on an internal `libusb` thread. Freeing transfer memory before all callbacks return causes a use-after-free.
 
-`libusb_close` **does not** reclaim in-flight transfers -- it only does
-`list_del`, clears `dev_handle`, and logs; it does **not** call callbacks and
-does **not** free memory. After that, IOKit aborts can still cause
-`darwin_async_io_callback` to run on a libusb internal thread. If memory has
-been freed by then, that is a use-after-free. This is one of the most common
-libusb pitfalls.
+`Runtime::Teardown()` and `UsbDataChannel::Shutdown()` enforce strict reverse-startup order:
 
-Correct order (implemented jointly by `Runtime::Stop()` and
-`UsbDataChannel::Shutdown()`):
+1. `Bridge::Stop()` sets stop flags, calls `link_->Interrupt()` to unblock BPF `read()`, joins `rx-inject` and `tx-extract`, and calls `DataChannel::Shutdown()`.
+2. `DataChannel::Shutdown()` sets its shutdown flag so callbacks stop resubmitting, cancels in-flight transfers, waits for the in-flight counter to reach zero, and frees transfers and buffers.
+3. Close the BPF descriptor.
+4. Destroy the `feth` pair.
+5. `StateMachine::Stop()` clears the packet filter to `0` and sends `HALT_MSG`, then stops the interrupt notification listener.
+6. Release USB interfaces and close the device handle.
+7. Destroy the `libusb` context and stop the event thread.
 
-```
-1. Bridge::Stop()
-     ├ set stop flag
-     ├ link->Interrupt()        interrupt blocking BPF read
-     ├ join rx-inject / tx-extract
-     └ DataChannel::Shutdown()
-          ├ set stop flag (callbacks must not resubmit)
-          ├ cancel all in-flight transfers
-          ├ **wait for in-flight count to reach zero** (every callback has returned)
-          └ only then libusb_free_transfer + free buffers
-2. close BPF
-3. destroy the feth pair
-4. state machine Stop(): SET filter=0 -> HALT
-5. release USB interfaces, close handle
-6. stop libusb event thread, libusb_exit
-```
-
-Two constraints to remember:
-
-- **In step 1, "wait for the in-flight count to reach zero" must never run on
-  the libusb event thread** -- the callbacks that decrement it run on that same
-  thread, so waiting there would deadlock.
-- On timeout, **leak memory deliberately rather than risk freeing it**. Leaking
-  a few hundred KB is far better than a use-after-free crash; a clear error log
-  must explain the decision.
-
----
+Waiting for in-flight transfers to reach zero must never happen on the `libusb` event thread because callbacks run on that thread and would deadlock. If transfer reclamation times out, Tethernet intentionally leaks those buffers and logs an error rather than risking a use-after-free crash.
 
 ## 9. Testability
 
-The development machine has **neither a USB device** (`libusb_get_device_list`
-returns 0) nor **root**. For that reason, every boundary that needs an external
-resource is abstracted behind an interface:
+Every external hardware or privilege dependency sits behind a batch-granular interface:
 
-| Interface | Production implementation | Test implementation |
-|---|---|---|
+| Interface | Production backend | Test backend |
+| --- | --- | --- |
 | `rndis::ControlChannel` | `usb::UsbControlChannel` | `testing::MockControlChannel` |
 | `usb::DataChannel` | `usb::UsbDataChannel` | `testing::MockDataChannel` |
 | `net::LinkBackend` | `net::BpfLink` | `net::LoopbackLink` |
 
-**The abstraction granularity is "batch", not "frame"**: one virtual call
-processes dozens or hundreds of frames, so the per-frame overhead is far below
-1 ns. A virtual call per frame would be unacceptable -- that design is
-deliberately avoided.
+Virtual dispatch runs once per frame batch rather than once per frame. That keeps call overhead to one virtual call per batch and lets state-machine, bridge, concurrency, and ThreadSanitizer tests run without a USB device or root privileges. Root `net.feth` tests skip unless you set `TETHERNET_ROOT_TESTS=1` as root.
 
-This lets every state-machine path (including device-queued indications,
-keep-alive failures, and reset replay) and every bridge path (including
-bidirectional concurrency, backpressure, pause, and shutdown under traffic) be
-tested offline and verified under ThreadSanitizer. feth/BPF cases that need
-root are **skipped rather than failed** by default and can be enabled explicitly
-with `TETHERNET_ROOT_TESTS=1`.
+## 10. Private ABI usage and risk
 
----
+Tethernet uses three declarations missing from the public macOS SDK, isolated in [darwin_abi.h](../include/tethernet/net/darwin_abi.h):
 
-## 10. Use and risk of private ABIs
-
-The project uses three things that are not in the public SDK:
-
-| Private ABI | Purpose | Risk and mitigation |
-|---|---|---|
-| `struct ifdrv` | parameter to `SIOCSDRVSPEC` | its size participates in the ioctl number calculation; a wrong size would only yield a non-existent ioctl (returning `ENOTTY`, never doing anything dangerous). `static_assert` pins size=40, every field offset, and the derived `SIOCSDRVSPEC=0x8028697b` |
-| `struct if_fake_request` | feth peer pairing | this file is byte-identical across every published tag from xnu-7195 (macOS 11) to xnu-12377 (macOS 26), and Apple's own `ifconfig fethN peer fethM` depends on it -- in practice it is frozen. Also pinned by `static_assert` (size=160) |
-| `BIOCSBATCHWRITE` / `BIOCSNOTSTAMP` | performance optimizations | **purely optional**. Always probed at runtime; on failure the code falls back to the generic path without affecting correctness |
-
-In one sentence: **functional ABIs have 15 years of validation and are backed by
-`static_assert`; optimization ABIs are probed at runtime. Neither can silently
-take the wrong path.**
-
----
+| Private ABI | Purpose | Mitigation |
+| --- | --- | --- |
+| `struct ifdrv` | Parameter header for `SIOCSDRVSPEC` and `SIOCGDRVSPEC` | `static_assert` verifies size `40`, field offsets, and computed ioctl numbers |
+| `struct if_fake_request` | `feth` peer pairing payload | Matches `if_fake_var.h` unchanged across macOS 11 through macOS 26 and backs `ifconfig fethN peer fethM`; `static_assert` pins size `160` |
+| `BIOCSBATCHWRITE` and `BIOCSNOTSTAMP` | Optional BPF throughput optimizations | Probed at runtime via `ioctl`; failures fall back to per-frame writes and kernel timestamps |
 
 ## 11. Code conventions
 
-| Category | Convention | Example |
-|---|---|---|
-| namespace | `lower_case` | `tethernet::rndis` |
-| type | `CamelCase` | `PacketMessageWriter` |
-| function and method (including accessors) | `CamelCase` | `MaxFrameBytes()` |
-| local variable and parameter | `lower_case` | `frame_length` |
-| private member | `lower_case_` | `bulk_in_endpoint_` |
-| constant / enum value | `k` + `CamelCase` | `kPacketMsgHeaderBytes` |
-| file | `snake_case`, `.h` / `.cc` | `packet_codec.h` |
-| message identifier | `k` + module prefix + `CamelCase` | `kNetBpfBindFailed`, `kCliUnknownOption` |
+Code formatting and naming follow `.clang-format` and the `readability-identifier-naming` rules in `.clang-tidy`:
 
-Accessors also use `CamelCase` (not the standard-library `lower_case` style) so
-that `readability-identifier-naming` can check everything mechanically, with no
-exceptions left to memory.
+| Item | Convention | Example |
+| --- | --- | --- |
+| Namespace | `lower_case` | `tethernet::rndis` |
+| Type | `CamelCase` | `PacketMessageWriter` |
+| Function and method | `CamelCase` | `MaxFrameBytes()` |
+| Local variable and parameter | `lower_case` | `frame_length` |
+| Private member | `lower_case_` | `bulk_in_endpoint_` |
+| Constant and enum value | `k` plus `CamelCase` | `kPacketMsgHeaderBytes` |
+| File name | `snake_case` | `packet_codec.h` |
+| Message identifier | `k` plus module plus `CamelCase` | `kNetBpfBindFailed` |
 
-`.clang-tidy` disables a number of checks that do not fit low-level systems
-programming, and every one of them has a stated reason. In particular,
-`performance-enum-size` must stay off -- this project's protocol enums **must**
-have an underlying type that exactly matches the wire field width (RNDIS is all
-LE32); shrinking them as the check suggests would corrupt the wire format.
+Accessors use `CamelCase` so `readability-identifier-naming` enforces one uniform rule across methods. `performance-enum-size` stays disabled in `.clang-tidy` because wire-format enums must use an explicit `std::uint32_t` underlying type matching RNDIS 32-bit fields.
