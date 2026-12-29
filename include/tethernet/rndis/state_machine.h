@@ -145,12 +145,9 @@ struct StateMachineConfig {
   /// MaxPacketsPerMessage=10. On such a device, every frame after the first would be
   /// silently dropped by the peer; clamping to 1 falls back to "one frame per transfer".
   ///
-  /// **But do not treat it as the default explanation for frame drops.** On a measured
-  /// Android device (reporting 10 packets / 15800 bytes) we ran an A/B: clamping to 1
-  /// was actually slower (TCP TX 125 vs 234 Mbps) and did not improve the drop rate --
-  /// that device's aggregation was **genuinely effective**. So this is a diagnostic /
-  /// backstop knob, not a switch for a known defect. See docs/BENCHMARKS.md "real-device
-  /// end-to-end measurements".
+  /// **But do not treat it as the default explanation for frame drops.** Devices with
+  /// multi-packet aggregation support can perform better with aggregation enabled;
+  /// keep this as a diagnostic or backstop knob rather than a default workaround.
   std::uint32_t max_tx_packets_per_message = 0;
 
   /// Packet filter bitmask to set.

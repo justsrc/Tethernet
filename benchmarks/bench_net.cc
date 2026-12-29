@@ -1,10 +1,9 @@
 // Benchmarks for the feth / BPF link layer -- requires root.
 //
-// This group fills in the items long left open at the end of docs/BENCHMARKS.md: the real
-// cost of BPF writes, the speedup of BIOCSBATCHWRITE over per-frame writes, the per-frame
-// cost of batched reads, and the round-trip latency of the feth data path. Before this,
-// these numbers all came from research estimates (that ~700 ns write cost came from
-// `write(/dev/null)`, not a measurement on a real BPF descriptor).
+// Measures link-layer costs directly on real feth pairs and BPF descriptors: the
+// cost of BPF writes, the speedup of BIOCSBATCHWRITE over per-frame writes, the
+// per-frame cost of batched reads, and the round-trip latency of the feth data
+// path, avoiding synthetic timing estimates such as `write(/dev/null)`.
 //
 // Fixture layout:
 //   feth0 (system side, assigned 10.99.99.1) <-> feth1 (driver side)

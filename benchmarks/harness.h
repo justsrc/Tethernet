@@ -5,8 +5,8 @@
 //   per second (pps), and bits per second (Gbps). google/benchmark's automatic iteration-count
 //   inference, statistical model, and JSON output are all unnecessary, and it would introduce
 //   a networked FetchContent dependency and significantly slow the build. This harness is
-//   only ~200 lines, yet it can directly output Markdown tables that can be pasted into
-//   docs/BENCHMARKS.md, saving a parsing layer.
+//   only ~200 lines, yet it prints standalone Markdown tables directly to
+//   stdout without needing a separate parsing layer.
 //
 // Measurement method (per benchmark):
 //   1. Warm up for several rounds to let the branch predictor, caches, and CPU frequency
@@ -163,7 +163,7 @@ class Runner {
   std::vector<Entry> entries_;
 };
 
-/// Renders the result set as a Markdown table that can be pasted directly into docs/BENCHMARKS.md.
+/// Renders the result set as a Markdown table to stdout.
 void PrintMarkdownReport(const std::vector<Result>& results, std::string_view title);
 
 /// Prints local environment information (CPU, core counts, cache line, build configuration);

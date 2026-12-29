@@ -2,8 +2,8 @@
 #
 # google/benchmark is not introduced: this project only needs three kinds of metrics --
 # "nanoseconds per frame / pps / Gbps". The lightweight harness bundled here (see
-# benchmarks/harness.h) is sufficient and can directly output a Markdown summary table to
-# docs/BENCHMARKS.md, saving a parsing layer.
+# benchmarks/harness.h) prints a standalone Markdown report to stdout without a
+# parsing layer.
 
 add_executable(
   tethernet_bench

@@ -1,13 +1,11 @@
 # Bench: manually triggered performance benchmarks.
 #
-# benchmarks/ ships a lightweight harness (benchmarks/harness.h) that prints
-# Markdown directly. Use this workflow for before/after comparison of a fix.
+# Benchmarks run manually with a lightweight harness (benchmarks/harness.h)
+# that prints a Markdown table to stdout for relative comparisons.
 #
-# Hosted runner hardware and scheduling are noisy: numbers from here support
-# relative comparisons only and must not be read next to the real-device
-# end-to-end figures in docs/BENCHMARKS.md (324 to 327 Mbps and alike).
-# Findings worth keeping get archived manually into docs/BENCHMARKS.md; the
-# artifact here only serves the analysis at hand.
+# Hosted runner hardware and scheduling are noisy, so numbers from here are
+# only for comparing runs on the same runner environment rather than measuring
+# physical-device throughput.
 
 name: Bench
 

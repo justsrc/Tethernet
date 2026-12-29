@@ -313,11 +313,9 @@ void Bridge::RunTransmitExtractor() noexcept {
         // 250 Mbps), and its overflow counter bs_drop comes back with every
         // ReadFrames call and is displayed in the statistics line's "kernel
         // drops" column -- nothing invisible about it.
-        // Measured consequence on real hardware: a full-frame chunk needs
-        // about 26 transfer slots while the pool only has 4; slots free up
-        // within a few hundred microseconds, yet the old code would not wait a
-        // single microsecond and dropped 30%+ of TX traffic here under load
-        // (docs/BENCHMARKS.md, "Real-device end-to-end measurements").
+        // Multi-packet chunks can require around 26 transfer slots while the pool
+        // only has 4; slots free up within a few hundred microseconds, yet the
+        // old code discarded frames immediately instead of waiting.
         //
         // The wait uses a bounded timeout: every wakeup returns to the top of
         // the loop and rechecks the stop/pause flags, so shutdown latency
