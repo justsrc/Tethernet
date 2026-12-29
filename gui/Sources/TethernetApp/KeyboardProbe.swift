@@ -16,9 +16,9 @@ import TethernetUIModel
 /// Modes:
 ///
 ///   * `walk` — facts only: presses successive Tabs and records where
-///     each lands. No assertions. (Round 10 — AGENTS.md pitfall 24 — used a
-///     DEBUG style lever to walk each row style; that lever has since been
-///     removed.)
+///     each lands. No assertions. (An earlier round — AGENTS.md pitfall 24 —
+///     used a DEBUG style lever to walk each row style; that lever has since
+///     been removed.)
 ///   * `matrix` — one pass per sidebar page: two Tabs (recorded), a
 ///     bare Down that must step to the next page, an Up that must step
 ///     back, then one Shift+Tab (recorded).

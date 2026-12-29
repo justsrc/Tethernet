@@ -101,8 +101,8 @@ struct NetworkCard: View {
         }
         // Segmented pickers are keyboard-inert under Keyboard
         // Navigation and the Accessibility pane's FKA toggle; `.menu`
-        // is the keyboard-operable replacement (AGENTS.md pitfall 24,
-        // round 8). Same style choice as LogCard's level filter.
+        // is the keyboard-operable replacement (AGENTS.md pitfall 24). Same
+        // style choice as LogCard's level filter.
         .pickerStyle(.menu)
         .labelsHidden()
     }
