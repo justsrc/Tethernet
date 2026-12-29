@@ -12,7 +12,7 @@
 //   and the service it creates is adopted by IPMonitor (DNS takes effect,
 //   the default route gets installed); an address configured by our own
 //   SIOCAIFADDR is not recognized by configd at all. This was confirmed by
-//   measurement in docs/GUI-SPIKE.md sections 3.2 / 6.3, so it must not be
+//   measurement in docs/GUI-SPIKE.md sections 3.2 and 6.2, so it must not be
 //   reverted to bare ioctls just to save one fork.
 #pragma once
 

@@ -1,399 +1,184 @@
 # Tethernet
 
-**A kext-free HoRNDIS alternative that brings Android USB tethering on macOS back to life.**
+macOS ships no RNDIS driver. Tethernet is a user-space RNDIS driver written in C++23 that exposes Android phones in USB tethering mode, Windows Phones, and Linux USB gadgets as standard macOS network interfaces. It replaces HoRNDIS on current macOS releases and runs on Apple Silicon and Intel Macs without a kernel extension, DriverKit, System Integrity Protection changes, or an Apple Developer account. You can use the `Tethernet.app` desktop app or the `tethernet-cli` command-line tool.
 
-Tethernet is a **user-space RNDIS driver for macOS**: it turns an RNDIS device (Android USB
-tethering, Windows Phone, embedded Linux gadgets, …) into a network interface that macOS can
-see and use — with **no kernel extension, no DriverKit, no SIP changes and no developer
-account**. Works the same on Apple Silicon and Intel. Ships with a GUI — pick a device,
-connect, configure IP in three clicks — plus a command-line tool, `tethernet-cli`.
+* **USB layer.** Tethernet runs asynchronous bulk transfers through [libusb](https://libusb.info/) and implements a full host-side RNDIS state machine.
+* **Network layer.** Tethernet creates a macOS `feth` virtual interface pair through `if_fake` and reads and writes raw Ethernet frames over BPF.
 
-- **USB side**: asynchronous bulk transfers via [libusb](https://libusb.info/), with a complete
-  host-side RNDIS state machine.
-- **Interface side**: macOS `feth` (`if_fake`) virtual interface pairs + BPF, reading and
-  writing raw Ethernet frames directly.
-- **No kernel code**: pure user-space C++23. No kext, no DriverKit, no need to disable SIP.
+## Compatibility
 
-> ⚠️ **Status**: all modules are implemented; 210 test cases (10,391 assertions) pass
-> under both a normal build and a ThreadSanitizer build. End-to-end throughput,
-> measured against a real Android phone: **~326 Mbps RX / ~240–300 Mbps TX, zero
-> retransmits in both directions** (USB 2.0 high-speed; theoretical ceiling 426 Mbps).
-> Methodology and full results: [docs/BENCHMARKS.md](docs/BENCHMARKS.md); the
-> verification checklist lives in [AGENTS.md](AGENTS.md) §6 (in English).
-
----
+* **Tethernet.app.** macOS 14 Sonoma or later on Apple Silicon and Intel Macs.
+* **tethernet-cli.** macOS 13.3 Ventura or later on Apple Silicon and Intel Macs.
+* **Devices.** Android phones with USB tethering enabled, Linux `g_ether` or `u_ether` USB gadgets such as Raspberry Pi Zero and BeagleBone, and Windows Phones. iPhones work out of the box on macOS and do not need Tethernet.
+* **macOS security.** SIP remains enabled, and Apple Silicon Macs remain at Full Security.
 
 ## Coming from HoRNDIS?
 
-If you landed here because **HoRNDIS stopped working after a macOS upgrade**, or because it
-shows up as blocked/"Disabled Software" with no *Allow* button on your Apple Silicon Mac —
-that is what Tethernet is for.
-
-[HoRNDIS](https://github.com/jwise/HoRNDIS) was the answer for years, and it is good software.
-But it is a **kernel extension**, and that is the part macOS keeps tightening:
+If [HoRNDIS](https://github.com/jwise/HoRNDIS) stopped working after a macOS upgrade, or appears as "Disabled Software" with no Allow button on Apple Silicon, Tethernet replaces it.
 
 | | HoRNDIS | Tethernet |
-|---|---|---|
-| Kind of software | Kernel extension (kext) | Plain user-space program |
-| Apple Silicon | Needs *Reduced Security* set in Recovery + a reboot before a third-party kext can load at all | Nothing to change — it is not a driver as far as the OS is concerned |
-| SIP | Commonly needs to be weakened | Untouched |
-| After a macOS upgrade | Kext may stop loading; re-approval or a rebuild is often needed | Just an app; nothing to re-approve |
-| Worst case failure | Kernel panic | The process exits |
-| Upstream status | Latest release 9.2 (Aug 2024); ["MacOS Sonoma not supported"](https://github.com/jwise/HoRNDIS/issues/169) still open | Actively developed |
+| --- | --- | --- |
+| Kind of software | Kernel extension | User-space program |
+| Apple Silicon | Requires Reduced Security in Recovery and a reboot to load | Runs under Full Security as an ordinary app |
+| SIP | Often requires weakening SIP | Leaves SIP untouched |
+| After a macOS upgrade | May stop loading until re-approved or rebuilt | Keeps working with nothing to re-approve |
+| Worst-case failure | Kernel panic | Process exits |
+| Upstream status | Latest release is 9.2 from August 2018; ["MacOS Sonoma not supported"](https://github.com/jwise/HoRNDIS/issues/169) remains open | Maintained |
 
-Tethernet reaches the same goal from the other side: instead of teaching the kernel to speak
-RNDIS, it speaks RNDIS **in user space** over libusb, and hands the resulting Ethernet frames
-to macOS through a `feth` virtual interface pair. The kernel never loads any of our code.
-
-**What you give up:** the interface is created by an app you have to start (the connection
-itself survives quitting the UI — it lives in a small privileged background component), and
-throughput is bounded by user-space copies rather than the USB link. In practice that has not
-been the limit: see the measured numbers above.
-
----
-
-## Why this exists
-
-The macOS kernel has **no** RNDIS driver. Plug in an Android phone with USB tethering enabled
-and no new interface shows up. Existing approaches either ship a kext (requires weakening SIP
-or Apple Silicon's security policy, a high signing bar, and breaks easily on system updates)
-or go through a Network Extension (requires a developer account plus system-extension
-approval). Tethernet takes a third route: **act as both the USB host and the network driver,
-entirely in user space**.
-
----
+Tethernet avoids both third-party kernel extensions and Apple Network Extensions, which require a paid Apple Developer account and system extension approval. Instead, it speaks RNDIS over `libusb` in user space and passes Ethernet frames to macOS through a `feth` virtual interface pair. Two trade-offs apply. You must start `Tethernet.app` or `tethernet-cli` to create the interface, though the privileged background helper keeps the connection alive if you quit the GUI, and user-space packet copies cap throughput below the raw USB link rate.
 
 ## Installation
 
-**Compatibility**: macOS 14 Sonoma, 15 Sequoia and 26 Tahoe, on Apple Silicon (M1–M4) and
-Intel. The command-line tool goes back to macOS 13.3 Ventura. Nothing needs to be disabled —
-SIP stays on, the Apple Silicon security policy stays at *Full Security*.
+### Homebrew
+
+Install either component from the [justsrc/homebrew-tap](https://github.com/justsrc/homebrew-tap) tap:
 
 ```bash
-# The GUI, Tethernet.app (macOS 14+)
+# GUI app for macOS 14 or later
 brew install justsrc/tap/tethernet
 
-# The command-line tool, tethernet-cli (macOS 13.3+)
+# Command-line tool for macOS 13.3 or later
 brew install justsrc/tap/tethernet-cli
 ```
 
-Both formulae build from source and pull in `libusb` automatically. The tap
-lives at [justsrc/homebrew-tap](https://github.com/justsrc/homebrew-tap).
+Both formulae install `libusb` automatically. They provide prebuilt Apple Silicon bottles on supported macOS versions and build from source otherwise.
 
-Launch the GUI like this (on first launch the app drops a Finder alias into
-/Applications, so Spotlight can find and launch Tethernet from then on):
+Launch the GUI with:
 
 ```bash
 open "$(brew --prefix)/opt/tethernet/Tethernet.app"
 ```
 
-On first run the app walks you through installing the privileged helper —
-one click, one admin password prompt.
+On first launch, Tethernet creates a Finder alias in `/Applications`, or `~/Applications` if `/Applications` is not writable, so Spotlight can find and open it. The app then guides you to click **Install the helper** and confirm once with an administrator password. If you uninstall the Homebrew formula later, uninstall the helper on the app's **Manage** page first, then run `brew uninstall tethernet`.
 
-You can also grab prebuilt artifacts straight from
-[Releases](https://github.com/justsrc/Tethernet/releases) (arm64 only). They are
-**unsigned**, so a browser download gets quarantined by Gatekeeper and you have to
-clear the attribute yourself:
+### GitHub Releases
+
+When prebuilt archives are published on [Releases](https://github.com/justsrc/Tethernet/releases), they target Apple Silicon `arm64` only. Intel Macs must install through Homebrew or build from source.
+
+Browser downloads carry a macOS Gatekeeper quarantine attribute because the binaries are unsigned. Clear it before running:
 
 ```bash
-xattr -d com.apple.quarantine tethernet-cli     # CLI
-xattr -dr com.apple.quarantine Tethernet.app    # GUI (recursive)
+xattr -d com.apple.quarantine tethernet-cli
+xattr -dr com.apple.quarantine Tethernet.app
 ```
 
-If that bothers you, use Homebrew above, or build it yourself as described in
-[Building from source](#building-from-source) — locally built artifacts carry no
-quarantine attribute.
-
----
+`Tethernet.app` bundles `libusb` inside the app. If you download the standalone `tethernet-cli` archive, install `libusb` with `brew install libusb` first. For source builds without quarantine attributes, see [docs/BUILDING.md](docs/BUILDING.md).
 
 ## Graphical interface
 
-Tethernet.app (SwiftUI) reduces the whole flow to three clicks — pick a device,
-connect, configure IP — and shows live throughput and logs.
+### Quick start
 
-It comes in two pieces: `Tethernet.app` runs as a **normal user**, and anything
-that needs root is handed to `tethernet-helper`, a privileged component launched
-on demand by launchd. Every privileged call carries an authorization credential
-the user has just confirmed. The app itself needs no entitlements.
+1. Launch `Tethernet.app`, click **Install the helper**, and enter an administrator password once.
+2. Connect your device with a USB data cable, unlock it, trust this Mac, and enable **USB tethering**.
+3. On the **Connection** page, select your device and click **Connect**.
+4. Switch to the **Network** page, leave **Automatic (DHCP)** selected, and click **Apply**. If Wi-Fi or Ethernet stays connected and you want internet traffic to go through the phone, enable **Route all traffic through this interface** before clicking **Apply**.
 
-The helper's installation payload is embedded in the .app
-(`Contents/Library/HelperTools/`); on first run the app walks you through
-installing it (see Installation above). If you prefer the terminal, this is
-exactly equivalent:
+### How the app works
 
-```bash
-sudo ./gui/Scripts/install-helper.sh
-```
+* **Five workspace pages.** The sidebar provides **Connection**, **Network**, **Throughput**, **Log**, and **Manage** pages, with MTU and device-MAC controls under **Connection** and real-time counters and logs under **Throughput** and **Log**.
+* **Unprivileged UI and XPC helper.** `Tethernet.app` runs as your normal user account with no entitlements and delegates privileged `feth`, BPF, and IP configuration calls over XPC to `com.tethernet.helper`, started on demand by `launchd`.
+* **Automatic (DHCP) and Static IP.** DHCP uses macOS `IPConfiguration` for leases, DNS, and scoped routing. Static IP validates addresses and netmask contiguity as you type and reads back active settings from macOS under **Currently effective**.
+* **Menu bar and background mode.** Closing the main window hides the Dock icon and keeps live upload and download rates in the menu bar. Quitting the app leaves an active connection running in `com.tethernet.helper` until you reopen the app and click **Disconnect**.
+* **Helper maintenance.** After upgrading `Tethernet.app`, the **Manage** page prompts you to click **Update the helper** so `/Library/PrivilegedHelperTools/com.tethernet.helper` matches the app. It also offers **Uninstall the helper…**. For terminal installation or removal without a git checkout, run `install-helper.sh` or `uninstall-helper.sh` inside `Tethernet.app/Contents/Library/HelperTools/`.
+* **Update checks.** Choose **Check for Updates…** in the **Tethernet** menu to query GitHub Releases on demand, or rely on the silent daily check with no telemetry. Because Gatekeeper blocks unsigned apps from replacing themselves, upgrades go through `brew upgrade tethernet` or a source rebuild. Disable automatic checks with `defaults write com.tethernet.app updateCheckDisabled -bool YES`.
 
-Uninstall: the Manage page of the app has an "Uninstall the helper…"
-button (terminal equivalent: `sudo ./gui/Scripts/uninstall-helper.sh`).
-
-The app lets you choose how the virtual interface gets its address:
-
-| Mode | Notes |
-|---|---|
-| Automatic (DHCP) | Handled by the system's IPConfiguration — lease, DNS and routes are all set up for you. Most phones ship a DHCP server, so this is the recommended choice |
-| Static IP | Enter address, netmask, gateway and DNS yourself. Validated as you type, including netmask contiguity |
-
-There is also a "Route all traffic through this interface" switch. With it off,
-only traffic explicitly bound to the interface uses it. You usually do not need
-it — when no other network is available, macOS picks this interface as the
-primary service on its own.
-
-**Background mode**: closing the main window keeps the app in the menu bar
-(the Dock icon is hidden) with live up/down rates on the status item; click it
-for a compact panel with shortcuts back to the main window. The connection
-itself lives in the privileged helper, so quitting the UI never drops it.
-
-**Update check**: "Tethernet → Check for Updates…" checks on demand; the app also
-checks once a day on its own (it only hits GitHub's public Releases API and
-reports nothing), lighting up a notice on the Manage page when a new version is
-out. The update itself still goes through `brew upgrade` or a source
-rebuild — with certificate-free distribution, auto-replacing the .app would be
-blocked by Gatekeeper, so the app deliberately only checks, never swaps. To
-disable the automatic check:
-`defaults write com.tethernet.app updateCheckDisabled -bool YES`.
-
-**Interface language**: "Tethernet → Language" offers Follow system / English,
-and the menu bar panel carries the same switch. Changes take effect
-**immediately** — no restart — and the log lines coming out of the library
-follow along (the language is pushed to the privileged helper too). The default
-is to follow the system language.
-
-**Requires** macOS 14+ (the CLI still supports 13.3+). Design notes and
-trade-offs are in [docs/GUI-ARCHITECTURE.md](docs/GUI-ARCHITECTURE.md).
-
----
+See [docs/GUI-ARCHITECTURE.md](docs/GUI-ARCHITECTURE.md) for process and XPC internals.
 
 ## Command-line tool
 
-Besides the GUI there is a command-line tool, `tethernet-cli` (installation above):
+Run `tethernet-cli` for terminal or headless setups:
 
 ```bash
-# First check whether the device is recognized (**no root needed**)
+# List detected RNDIS devices without root
 tethernet-cli --list
 
-# Start the driver
+# Start the driver and print the created interface name, such as feth0
 sudo tethernet-cli
 
-# In another terminal, configure the new interface (RNDIS devices usually run a DHCP server)
+# In another terminal, acquire a DHCP lease on the printed interface
 sudo ipconfig set feth0 DHCP
 ipconfig getifaddr feth0
+
+# Optional: switch the global default route if Wi-Fi or Ethernet stays connected
+sudo route -n change default "$(ipconfig getoption feth0 router)"
 ```
 
-> The commands above assume an installed `tethernet-cli` (on your `PATH`). If you
-> built from source, substitute `./build/bin/tethernet-cli`.
-
-On a successful start the program prints the interface it created along with the follow-up
-commands. `Ctrl-C` shuts down gracefully (the device is taken out of RNDIS first, then the
-interface is destroyed).
-
-Common options (see `--help` for the full list):
-
-| Option | Description |
-|---|---|
-| `--list` | List detected RNDIS devices and exit; no root required |
-| `--vid` / `--pid` | Select a device (hex), for multi-device setups |
-| `--stats 1000` | Print a throughput/drop statistics line every second |
-| `--log debug` | Enable detailed protocol interaction logging |
-| `--max-transfer-kb` | The main throughput tuning knob — see [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
-| `--lang en\|auto` | Interface language, default `auto` (see below) |
-
-**Language**: by default the tool checks `TETHERNET_LANG`, `LC_ALL`,
-`LC_MESSAGES` and `LANG` in that order and takes the first non-empty value.
-English is the only language shipped today, so `en` and `auto` both select it
-and any other value is rejected with an error.
-
-```bash
-tethernet-cli --lang en --help     # pick explicitly
-TETHERNET_LANG=en tethernet-cli --list
-```
-
-> ⚠️ Whether `sudo` passes `LANG` through depends on your sudoers `env_keep`, so
-> `sudo tethernet-cli` may not see the same environment as your terminal — pass
-> `--lang` explicitly in that case.
-
-### Why root is needed
-
-| Operation | Root? | Reason |
-|---|---|---|
-| Create / destroy `feth` | ✔ | The kernel enforces `proc_suser` on `SIOCIFCREATE2` / `SIOCSDRVSPEC` |
-| Open `/dev/bpf*` | ✔ | The nodes are `0600 root:wheel`, and macOS has **no** equivalent of FreeBSD's `access_bpf` group |
-| libusb claiming the RNDIS interface | ✘ | The macOS kernel has **no** RNDIS driver, so nothing else holds the interface. A non-sandboxed command line program needs neither root nor an entitlement |
-
-In other words, root is a requirement of the interface side, not the USB side — which is why
-`--list` works without it.
-
----
-
-## Troubleshooting
-
-| Symptom | Cause and fix |
-|---|---|
-| `--list` finds no device | ① Try a different **data** cable (many are power-only); ② enable "USB tethering" on the device; ③ unlock the phone and trust this computer. Use `system_profiler SPUSBDataType` to check whether the system sees the device at all |
-| `claiming the RNDIS data interface failed [libusb: LIBUSB_ERROR_ACCESS]` | Something else owns the interface. Check for a third-party kext such as HoRNDIS, or another user-space program using the device |
-| `creating the feth virtual interface requires root` | Run it with `sudo` |
-| `sysctl net.link.fake.hwcsum is 1, expected 0` | These switches are **snapshotted when the feth is created**; changing them afterwards has no effect. Do `sudo sysctl -w net.link.fake.hwcsum=0` first, then start |
-| `ipconfig set feth0 DHCP` gets no address | Make sure tethering is actually on at the device side; use `--stats 1000` to see whether TX frames go out and RX frames come back |
-| Interface is configured but there is no connectivity | The default route still points at the old interface. `sudo route -n change default $(ipconfig getoption feth0 router)` — note this displaces the existing default route |
-| Throughput far below expectations | Check the "device aggregation limit N packets" and "link batch write" lines in the startup log, then work through the checklist in [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
-| The interface is gone after a reboot | `ipconfig set` creates a **temporary** service that only lives until the next network configuration change, and never appears in System Settings. That is a macOS limitation, not a bug |
-
-### Questions people usually arrive with
-
-**Does Android USB tethering work on macOS at all?**
-Not out of the box — macOS ships no RNDIS driver, so an Android phone in USB tethering mode
-simply produces no network interface. That is what Tethernet adds.
-
-**Do I have to disable SIP, or lower the security policy on Apple Silicon?**
-No. Those are requirements of *kernel extensions*. Tethernet is an ordinary program; the
-kernel never loads any of its code. The privileged part is a small background component that
-needs an admin password once, at install time.
-
-**HoRNDIS shows as "Disabled Software" / has no *Allow* button. Can I fix it?**
-That is macOS refusing to load a third-party kext, not something the kext can fix from its
-side. On Apple Silicon, loading one at all requires booting into Recovery and lowering the
-security policy. Tethernet avoids the whole category of problem.
-
-**Does it work on M1 / M2 / M3 / M4?**
-Yes — Apple Silicon and Intel take the same code path. There is nothing architecture-specific
-about it beyond ordinary compilation.
-
-**Is my device supported?**
-Anything that presents an RNDIS interface: most Android phones with USB tethering enabled,
-Windows Phone, and Linux `g_ether`/`u_ether` USB gadgets (Raspberry Pi Zero, BeagleBone …).
-Run `tethernet-cli --list` to check — it needs no root.
-
-**Does iPhone tethering need this?**
-No. macOS supports iPhone USB tethering natively; Tethernet is for the devices it does not
-cover.
-
----
+Press `Ctrl-C` to exit RNDIS mode and destroy the virtual interface pair. See [docs/CLI.md](docs/CLI.md) for all 17 flags, why root is needed for `feth` and BPF while USB discovery is unprivileged, `--stats` output fields, and environment variables. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) when something fails.
 
 ## Architecture
 
+```text
+┌────────────────────────────── macOS kernel ───────────────────────────────┐
+│                                                                           │
+│   IP stack / routing / DHCP client                                        │
+│        │                                                                  │
+│        ▼                                                                  │
+│   ┌─────────┐    if_fake peer pair    ┌─────────┐                         │
+│   │  feth0  │ ◄─────────────────────► │  feth1  │                         │
+│   │(system) │                         │(driver) │                         │
+│   └─────────┘                         └────┬────┘                         │
+│    IP + routes                             │ BPF                          │
+└────────────────────────────────────────────┼──────────────────────────────┘
+                                             │ read() / write() raw Ethernet frames
+┌────────────────────────────────────────────┼──────────────────────────────┐
+│   Tethernet (user space)                   │                              │
+│                                            ▼                              │
+│   ┌─────────────────────── data path bridge ──────────────────────────┐   │
+│   │ TX: BPF batch read -> coalesce -> RNDIS_PACKET_MSG -> bulk OUT    │   │
+│   │ RX: bulk IN -> split RNDIS_PACKET_MSG -> SPSC queue -> BPF write  │   │
+│   └────────────────────────────────┬──────────────────────────────────┘   │
+│                                    │                                      │
+│   ┌───────── RNDIS state machine ──┴───────┐                              │
+│   │ INITIALIZE / QUERY / SET / KEEPALIVE / │                              │
+│   │ RESET / INDICATE_STATUS / HALT         │                              │
+│   └────────────────────┬───────────────────┘                              │
+│                        │                                                  │
+│   ┌────────────────────┴─── libusb ───────────────────┐                   │
+│   │ control:      SEND_ENCAPSULATED_COMMAND /         │                   │
+│   │               GET_ENCAPSULATED_RESPONSE           │                   │
+│   │ notification: interrupt IN (RESPONSE_AVAILABLE)   │                   │
+│   │ data:         bulk IN / bulk OUT (async, pooled)  │                   │
+│   └────────────────────────┬──────────────────────────┘                   │
+└────────────────────────────┼──────────────────────────────────────────────┘
+                             │ USB
+                      ┌──────┴───────┐
+                      │ RNDIS device │
+                      └──────────────┘
 ```
-        ┌──────────────────────────────── macOS kernel ────────────────────────────────┐
-        │                                                                              │
-        │   IP stack / routing / DHCP client                                           │
-        │        │                                                                     │
-        │        ▼                                                                     │
-        │   ┌─────────┐    if_fake peer pair    ┌─────────┐                            │
-        │   │  feth0  │ ◄─────────────────────► │  feth1  │                            │
-        │   │(system) │                         │(driver) │                            │
-        │   └─────────┘                         └────┬────┘                            │
-        │    IP + routes                             │ BPF                             │
-        └────────────────────────────────────────────┼─────────────────────────────────┘
-                                                     │ read() / write() raw Ethernet frames
-        ┌────────────────────────────────────────────┼─────────────────────────────────┐
-        │   Tethernet (user space)                   │                                 │
-        │                                            ▼                                 │
-        │   ┌───────────────────────── data path bridge ─────────────────────────┐     │
-        │   │ TX: BPF batch read → coalesce frames → RNDIS_PACKET_MSG → bulk OUT │     │
-        │   │ RX: bulk IN → split RNDIS_PACKET_MSG → SPSC queue → BPF write      │     │
-        │   └──────────────────────────────────┬─────────────────────────────────┘     │
-        │                                      │                                       │
-        │   ┌───────── RNDIS state machine ──────────┐                                 │
-        │   │ INITIALIZE / QUERY / SET / KEEPALIVE / │                                 │
-        │   │ RESET / INDICATE_STATUS / HALT         │                                 │
-        │   └────────────────────┬───────────────────┘                                 │
-        │                        │                                                     │
-        │   ┌───────────────────── libusb ─────────────────────┐                       │
-        │   │ control:      SEND_ENCAPSULATED_COMMAND /        │                       │
-        │   │               GET_ENCAPSULATED_RESPONSE          │                       │
-        │   │ notification: interrupt IN (RESPONSE_AVAILABLE)  │                       │
-        │   │ data:         bulk IN / bulk OUT (async, pooled) │                       │
-        │   └─────────────────────────┬────────────────────────┘                       │
-        └─────────────────────────────┼────────────────────────────────────────────────┘
-                                      │ USB
-                                ┌─────┴──────┐
-                                │RNDIS device│
-                                └────────────┘
-```
-
----
-
-## Building from source
-
-Requirements: macOS 13.3+, Xcode command line tools (Apple clang with C++23 support),
-CMake ≥ 3.24, libusb 1.0.
-
-```bash
-brew install libusb cmake
-```
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build -j
-```
-
-Output: `build/bin/tethernet-cli`.
-
-### Building the GUI
-
-Requires the full Xcode toolchain. On top of the build directory above:
-
-```bash
-cmake --build build --target gui        # same as ./gui/Scripts/build-gui.sh
-open dist/Tethernet.app
-```
-
-### Build options
-
-| Option | Default | Description |
-|---|---|---|
-| `TETHERNET_BUILD_TESTS` | `ON` | Build unit tests |
-| `TETHERNET_BUILD_BENCHMARKS` | `ON` | Build benchmarks |
-| `TETHERNET_WARNINGS_AS_ERRORS` | `OFF` | Treat warnings as errors |
-| `TETHERNET_NATIVE_ARCH` | `OFF` | `-mcpu=native`; the binary is no longer portable |
-| `TETHERNET_ENABLE_LTO` | `OFF` | Link-time optimization |
-| `TETHERNET_ENABLE_ASAN` | `OFF` | AddressSanitizer |
-| `TETHERNET_ENABLE_UBSAN` | `OFF` | UndefinedBehaviorSanitizer |
-| `TETHERNET_ENABLE_TSAN` | `OFF` | ThreadSanitizer (**required to validate the lock-free structures**) |
-
-### Tests
-
-```bash
-ctest --test-dir build --output-on-failure
-```
-
-The lock-free queue and the multi-threaded data path are validated separately under
-ThreadSanitizer:
-
-```bash
-cmake -S . -B build-tsan -DTETHERNET_ENABLE_TSAN=ON
-cmake --build build-tsan -j
-ctest --test-dir build-tsan --output-on-failure
-```
-
-### Benchmarks
-
-```bash
-cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release
-cmake --build build-rel -j
-./build-rel/bin/tethernet_bench
-```
-
-Aggregated results: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
----
 
 ## Documentation
 
-The documents below are written in English.
+### User and build guides
 
 | Document | Contents |
-|---|---|
-| [docs/DESIGN.md](docs/DESIGN.md) | **Overall design**: why feth+BPF, module breakdown, concurrency model, teardown ordering, risk assessment of the private ABI |
-| [docs/RNDIS-PROTOCOL.md](docs/RNDIS-PROTOCOL.md) | **Protocol reference**: field offsets, status codes, OIDs, state machine, device quirks. Includes the three rules that are easiest to get wrong |
-| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | **Tuning guide**: the knobs, how to identify the bottleneck, known limits |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | **Benchmark results** (auto-generated) + methodology and known limitations |
-| [docs/GUI-ARCHITECTURE.md](docs/GUI-ARCHITECTURE.md) | **Graphical interface**: process and trust model, data flow, implementation constraints, what is and is not implemented |
-| [docs/GUI-SPIKE.md](docs/GUI-SPIKE.md) | **Feasibility spike**: why privilege escalation is done this way, and the three routes that were ruled out |
-| [AGENTS.md](AGENTS.md) | Implementation notes: verified facts about the environment, progress, **pitfalls hit along the way**, and the to-be-verified checklist |
+| --- | --- |
+| [docs/CLI.md](docs/CLI.md) | Complete CLI options, root permission breakdown, `--stats` counters, and locale rules. |
+| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Verbatim error lookup, GUI and CLI fixes, sysctl checks, routing recovery, and FAQ. |
+| [docs/BUILDING.md](docs/BUILDING.md) | Build prerequisites, CMake options, C++ and Swift test runs, sanitizers, and linting. |
 
----
+### Architecture and engineering notes
+
+| Document | Contents |
+| --- | --- |
+| [docs/DESIGN.md](docs/DESIGN.md) | Overall design, `feth` and BPF architecture, module layering, concurrency, teardown order, and private ABI risks. |
+| [docs/RNDIS-PROTOCOL.md](docs/RNDIS-PROTOCOL.md) | RNDIS wire offsets, status codes, OIDs, state machine, and device quirks. |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Tuning knobs, bottleneck diagnosis, and known platform limits. |
+| [docs/GUI-ARCHITECTURE.md](docs/GUI-ARCHITECTURE.md) | GUI process and trust model, XPC design, UI constraints, and scope. |
+| [docs/GUI-SPIKE.md](docs/GUI-SPIKE.md) | Privilege escalation spike and the three alternatives ruled out. |
+
+Verified platform measurements, build conventions, CI overview, and pitfalls live in [AGENTS.md](AGENTS.md).
+
+## Acknowledgements
+
+Tethernet builds on [XiaoMiku01/TetherKit](https://github.com/XiaoMiku01/TetherKit), created by [XiaoMiku01](https://github.com/XiaoMiku01). The core C++23 RNDIS host implementation, `feth` and BPF link layer, SwiftUI interface, LaunchDaemon XPC helper model, and protocol documentation originated there. This repository continues development as Tethernet in English.
+
+Thanks to upstream and fork contributors whose commits are part of this codebase:
+
+* [Panth Patel](https://github.com/PanthPtl2005) for fixing quarantined LaunchDaemon plist installation on macOS 27.
+* [Arpit Khandelwal](https://github.com/Arpit-Khandelwal) for scoping helper ownership changes in `/Library/PrivilegedHelperTools` to Tethernet files.
+
+Thanks also to the [libusb](https://libusb.info/) and [doctest](https://github.com/doctest/doctest) maintainers, and to [HoRNDIS](https://github.com/jwise/HoRNDIS) for documenting macOS RNDIS quirks before user-space replacements existed.
 
 ## Licenses
 
-Tethernet is released under the [MIT License](LICENSE). Third-party components and their licenses (including libusb under LGPL-2.1) are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Tethernet is licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party notices and license texts, including `libusb` under LGPL-2.1 and `doctest` under MIT.

@@ -26,7 +26,7 @@ import SwiftUI
 ///     `Task { @MainActor }` alike — and `NSApp.currentEvent` is not a
 ///     reliable discriminator there: it can be nil, but out-of-process
 ///     AX turns leave a stale event from an earlier click (AGENTS.md
-///     pitfall 24 round 6). Such turns must route through
+///     pitfall 24). Such turns must route through
 ///     `writeDirect`, never through the hop.
 ///
 /// The write itself always carries an instant `Transaction`, so
@@ -41,7 +41,7 @@ public enum ButtonTurn {
     /// runloop hop. `NSApp.currentEvent` is `nil` outside user turns
     /// (programmatic writes therefore land direct), but accessibility
     /// press turns are not reliably nil — AppKit can leave a stale
-    /// event (pitfall 24 round 6) — so those route through
+    /// event (pitfall 24) — so those route through
     /// `writeDirect`, never through this nil check.
     private static let hopTurns: Set<NSEvent.EventType> = [
         .leftMouseDown, .leftMouseUp,

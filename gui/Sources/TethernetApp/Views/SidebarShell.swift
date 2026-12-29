@@ -28,18 +28,16 @@ struct SidebarShell: View {
 
     /// Keyboard-focus engine state for the row group. Under Full
     /// Keyboard Access the rows participate, and whatever the engine
-    /// advances to is where AX focus must answer — AGENTS.md pitfall 24
-    /// round 8.
+    /// advances to is where AX focus must answer — AGENTS.md pitfall 24.
     @FocusState private var focusedRow: SidebarPage?
     /// The accessibility-focus engine state: writing it posts
     /// `kAXFocusedUIElementChanged`, so the app's answer to
     /// `kAXFocusedUIElement` tracks what this shell writes (the user's
     /// selection). This is the ONLY sanctioned way to move AX focus
     /// in-process — the outside-facing `AXUIElementSetAttributeValue`
-    /// write is a confirmed no-op on our own element (AGENTS.md pitfall 24
-    /// round 8; probe-confirmed). Round 11: no key claim reads this vend
-    /// any more; the window's Return claim reads the system-wide focus
-    /// track.
+    /// write is a confirmed no-op on our own element (AGENTS.md pitfall 24;
+    /// probe-confirmed). No key claim reads this property any more; the
+    /// window's Return claim reads the system-wide focus track.
     @AccessibilityFocusState private var axFocusedRow: SidebarPage?
 
     private var selection: SidebarPage {
@@ -275,7 +273,7 @@ struct SidebarShell: View {
             // Re-anchor keyboard focus only when the engine already holds a row;
             // never steal focus from content. Window-level arrow/Return claims
             // write the storage key directly and must not pull focus back to the
-            // sidebar (AGENTS.md pitfall 24 round 11).
+            // sidebar (AGENTS.md pitfall 24).
             if focusedRow != nil, let page = SidebarPage(rawValue: newRaw) {
                 focusedRow = page
             }

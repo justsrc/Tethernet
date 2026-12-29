@@ -1,0 +1,6 @@
+{
+  // Long-form prose and wide tables are the house style in this repository.
+  // Hard-wrapping them at 80 columns hurts both the source and the diffs, so
+  // the line-length rule stays off. Every other default rule applies.
+  "MD013": false
+}

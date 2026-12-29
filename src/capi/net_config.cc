@@ -10,7 +10,7 @@
 //   path; the service it creates is adopted wholesale by IPMonitor. The very
 //   same dynamic-store keys are ignored when written by hand and honored when
 //   written through IPConfiguration -- the difference is only whether the
-//   service was registered through the proper path (sections 3.2 / 6.3).
+//   service was registered through the proper path (sections 3.2 and 6.2).
 //
 //   The cost: `ipconfig set` creates a **temporary service** that lives only
 //   until the next network configuration change, and it does not appear in
