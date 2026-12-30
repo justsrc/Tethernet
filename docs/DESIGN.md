@@ -27,41 +27,50 @@ Four options exist on macOS:
 
 Tethernet uses `feth` and BPF because RNDIS carries raw L2 Ethernet frames. Passing raw Ethernet frames between USB and `feth` lets the device DHCP server and ARP broadcasts reach the macOS IP stack directly, so Tethernet needs no user-space ARP proxy, IPv6 neighbor discovery handler, or DHCP client.
 
-The trade-offs are root privileges to create `feth` interfaces and open `/dev/bpf*`, one extra `mbuf` copy per direction, and the Darwin `bpfwrite` frame limit of `MTU + 18` bytes.
+Running in user space avoids kernel extensions such as [HoRNDIS](https://github.com/jwise/HoRNDIS). SIP stays enabled, Apple Silicon Macs keep Full Security, macOS upgrades break no kext approvals, and faults exit a process instead of causing a kernel panic.
+
+Four trade-offs apply. Creating `feth` pairs and opening `/dev/bpf*` requires root privileges, one extra `mbuf` copy per direction caps peak throughput below raw USB link speed, and Darwin `bpfwrite` limits frames to `MTU + 18` bytes. You also start `Tethernet.app` or `tethernet-cli` to expose the interface, though `com.tethernet.helper` keeps an active connection running if you quit the GUI.
 
 ## 2. Overall architecture
 
 ```text
-+-------------------------------- macOS kernel --------------------------------+
-|  IP stack / routing / DHCP client                                            |
-|       |                                                                      |
-|       v                                                                      |
-|  +---------+   if_fake peer pair   +---------+                               |
-|  |  feth0  | <-------------------> |  feth1  |                               |
-|  | (system |                       | (driver |                               |
-|  |  side)  |                       |  side)  |                               |
-|  +---------+                       +----+----+                               |
-|   IP and routing                        | BPF, single descriptor             |
-|   MAC = device permanent address        | for both receive and send          |
-+-----------------------------------------+------------------------------------+
-                                          |
-+-----------------------------------------+------------------------------------+
-|  Tethernet (user space)                 v                                    |
-|  +--------- core::Bridge, 3 data-path threads ----------------------------+  |
-|  |  RX: bulk IN callback -> FrameRing -> batched BPF write                |  |
-|  |  TX: batched BPF read -> RNDIS aggregation -> async bulk OUT           |  |
-|  +----------------------------------+-------------------------------------+  |
-|  +----- rndis::StateMachine, Runtime control thread ----------------------+  |
-|  |  INITIALIZE / QUERY / SET / KEEPALIVE / RESET / HALT / INDICATE_STATUS |  |
-|  +----------------------------------+-------------------------------------+  |
-|  +----- usb::Device and DataChannel --------------------------------------+  |
-|  |  control channel (EP0) + interrupt IN; async bulk IN/OUT transfer pool |  |
-|  +----------------------------------+-------------------------------------+  |
-+-------------------------------------+----------------------------------------+
-                                      | USB
-                                 +----+-------+
-                                 | RNDIS dev  |
-                                 +------------+
+┌────────────────────────────── macOS kernel ───────────────────────────────┐
+│                                                                           │
+│   IP stack / routing / DHCP client                                        │
+│        │                                                                  │
+│        ▼                                                                  │
+│   ┌─────────┐    if_fake peer pair    ┌─────────┐                         │
+│   │  feth0  │ ◄─────────────────────► │  feth1  │                         │
+│   │ system  │                         │ driver  │                         │
+│   └─────────┘                         └────┬────┘                         │
+│    IP + routes                             │ BPF, single descriptor       │
+│    MAC = device permanent address          │ for both receive and send    │
+└────────────────────────────────────────────┼──────────────────────────────┘
+                                             │ read() / write() raw Ethernet frames
+┌────────────────────────────────────────────┼──────────────────────────────┐
+│   Tethernet user space                     ▼                              │
+│                                                                           │
+│   ┌────────── core::Bridge, 3 data-path threads ──────────────────────┐   │
+│   │ TX: BPF batch read -> coalesce RNDIS_PACKET_MSG -> async bulk OUT │   │
+│   │ RX: bulk IN callback -> split -> FrameRing -> batched BPF write   │   │
+│   └────────────────────────────────┬──────────────────────────────────┘   │
+│                                    │                                      │
+│   ┌────────── rndis::StateMachine, Runtime control thread ────────────┐   │
+│   │ INITIALIZE / QUERY / SET / KEEPALIVE / RESET / INDICATE_STATUS /  │   │
+│   │ HALT                                                              │   │
+│   └────────────────────┬──────────────────────────────────────────────┘   │
+│                        │                                                  │
+│   ┌────────────────────┴─── usb::Device and DataChannel (libusb) ─────┐   │
+│   │ control:      SEND_ENCAPSULATED_COMMAND /                         │   │
+│   │               GET_ENCAPSULATED_RESPONSE                           │   │
+│   │ notification: interrupt IN (RESPONSE_AVAILABLE)                   │   │
+│   │ data:         bulk IN / bulk OUT (async, pooled)                  │   │
+│   └────────────────────────┬──────────────────────────────────────────┘   │
+└────────────────────────────┼──────────────────────────────────────────────┘
+                             │ USB
+                      ┌──────┴───────┐
+                      │ RNDIS device │
+                      └──────────────┘
 ```
 
 ### Modules and dependency direction
