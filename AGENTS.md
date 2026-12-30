@@ -92,10 +92,13 @@ Tethernet/
 ├── .markdownlint.jsonc        Markdownlint configuration
 ├── AGENTS.md                  Agent and contributor working memory
 ├── CMakeLists.txt             Top-level build definition, C++23, macOS 13.3 floor
+├── CONTRIBUTORS.md            Contributor credits
+├── LICENSE                    MIT license text
+├── README.md                  Project overview and quick start
 ├── THIRD_PARTY_NOTICES.md     libusb LGPL-2.1 and doctest MIT notices
 ├── benchmarks/                In-tree microbenchmarks and tethernet_bench target
 ├── cmake/                     LibUSB discovery, warnings, sanitizers, optimization, symbol allowlist
-├── docs/                      User guides, design docs, and license texts
+├── docs/                      GUI, CLI, troubleshooting, build, design, and protocol docs
 ├── gui/
 │   ├── Package.swift          SwiftPM targets and macOS 26 SDK linker version flag
 │   ├── Resources/             Info.plist, AppIcon.icns, LaunchDaemon plist
