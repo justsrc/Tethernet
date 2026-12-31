@@ -41,7 +41,7 @@ xattr -dr com.apple.quarantine Tethernet.app
 3. Select the device on **Connection** and click **Connect**.
 4. Switch to **Network**, leave **Automatic (DHCP)** selected, and click **Apply**. Enable **Route all traffic through this interface** before applying if Wi-Fi or Ethernet stays connected.
 
-See [docs/GUI.md](docs/GUI.md) for all five workspace pages, Static IP options, menu bar mode, helper scripts, and update checks.
+See [GUI.md](docs/GUI.md) for all five workspace pages, Static IP options, menu bar mode, helper scripts, and update checks.
 
 ### Command line
 
@@ -51,22 +51,20 @@ sudo tethernet-cli
 sudo ipconfig set feth0 DHCP
 ```
 
-Press `Ctrl-C` to exit and destroy the virtual `feth` pair. See [docs/CLI.md](docs/CLI.md) for all 17 options, root permission details, routing commands, and `--stats` counters.
+Press `Ctrl-C` to exit and destroy the virtual `feth` pair. See [CLI.md](docs/CLI.md) for all 17 options, root permission details, routing commands, and `--stats` counters.
 
 ## Documentation
 
-| Guide | Contents |
-| --- | --- |
-| [docs/GUI.md](docs/GUI.md) | Desktop app workflow, network configuration, menu bar mode, helper management, and updates |
-| [docs/CLI.md](docs/CLI.md) | CLI flags, root permissions, DHCP routing commands, and statistics fields |
-| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Error fixes, HoRNDIS migration comparison, sysctl checks, routing recovery, and FAQ |
-| [docs/BUILDING.md](docs/BUILDING.md) | Build prerequisites, CMake options, C++ and Swift tests, sanitizers, and linting |
-| [docs/DESIGN.md](docs/DESIGN.md) | System architecture diagram, `feth` and BPF model, module layers, concurrency, and ABI risks |
-| [docs/RNDIS-PROTOCOL.md](docs/RNDIS-PROTOCOL.md) | Wire offsets, status codes, OIDs, state machine, and device quirks |
-| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Tuning options, bottleneck diagnostics, and platform ceilings |
-| [docs/GUI-ARCHITECTURE.md](docs/GUI-ARCHITECTURE.md) | XPC trust model, C ABI boundaries, and macOS 26 window constraints |
-| [docs/GUI-SPIKE.md](docs/GUI-SPIKE.md) | Privilege escalation spike and rejected alternatives |
-| [AGENTS.md](AGENTS.md) | Hardware measurements, conventions, CI structure, and pitfalls |
+* [GUI.md](docs/GUI.md)
+* [CLI.md](docs/CLI.md)
+* [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
+* [BUILDING.md](docs/BUILDING.md)
+* [DESIGN.md](docs/DESIGN.md)
+* [RNDIS-PROTOCOL.md](docs/RNDIS-PROTOCOL.md)
+* [PERFORMANCE.md](docs/PERFORMANCE.md)
+* [GUI-ARCHITECTURE.md](docs/GUI-ARCHITECTURE.md)
+* [GUI-SPIKE.md](docs/GUI-SPIKE.md)
+* [AGENTS.md](AGENTS.md)
 
 ## Acknowledgements
 
