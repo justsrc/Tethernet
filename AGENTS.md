@@ -64,7 +64,7 @@ Tethernet/
 ├── .clang-tidy                Static analysis and identifier naming rules
 ├── .github/
 │   ├── actions/               Composite action minting short-lived tap tokens
-│   ├── scripts/               Vendored clang-format-diff.py for lint gates
+│   ├── scripts/               Vendored clang-format-diff.py and ci-scope.py path classifier
 │   ├── workflows/             tests, build, lint, codeql, bench, release, pre-release, update-tap
 │   └── dependabot.yml         Weekly action updates and merge rules
 ├── .markdownlint.jsonc        Markdownlint configuration
@@ -162,9 +162,10 @@ Only English ships today. `Language`, `TextIn()`, `ParseLanguage()`, `tn_set_lan
 
 ### 5.2 CI workflows and releases
 
-* `.github/workflows/tests.yml` runs on pushes to `main`, pull requests, manual dispatch, and Mondays at 06:00 UTC. `build-test`, `gui`, and `abi-check` run on `macos-15`, `macos-26`, and `xcode-27`; `deployment-target` for the macOS `13.3` compile floor, `tsan`, and `asan-ubsan` run only on `macos-26`. The `xcode-27` legs pin `/Applications/Xcode_27.1.app` to avoid selecting the `Xcode_27.2.0` release candidate symlink.
-* `.github/workflows/lint.yml` runs `clang-format-diff.py` on changed C++ lines as a hard gate and runs `clang-tidy` as advisory output.
-* `.github/workflows/codeql.yml` builds `arm64` C++ objects with `-DTETHERNET_BUILD_TESTS=OFF` so vendored `doctest` stays out of analysis.
+* `.github/workflows/tests.yml`, `.github/workflows/lint.yml`, and `.github/workflows/codeql.yml` scope macOS jobs via `.github/scripts/ci-scope.py` in an `ubuntu-latest` `scope` job on `pull_request`, skip irrelevant pushes to `main` via `push.paths` / `push.paths-ignore`, and report required status checks through lightweight `ubuntu-latest` gate jobs (`Tests Gate`, `Lint Gate`, `CodeQL Gate`) so docs-only or subsystem-scoped PRs never deadlock `Protect main` or waste macOS runners.
+* `.github/workflows/tests.yml` runs on pushes to `main` (excluding docs/lint/release-only paths), pull requests, manual dispatch, and Mondays at 06:00 UTC. `schedule` and `workflow_dispatch` run all jobs unconditionally. `build-test`, `gui`, and `abi-check` run on `macos-15`, `macos-26`, and `xcode-27`; `deployment-target` for the macOS `13.3` compile floor, `tsan`, and `asan-ubsan` run only on `macos-26`. The `xcode-27` legs pin `/Applications/Xcode_27.1.app` to avoid selecting the `Xcode_27.2.0` release candidate symlink.
+* `.github/workflows/lint.yml` runs `clang-format-diff.py` on changed C++ lines as a hard gate and runs `clang-tidy` as advisory output when C++, CMake, or lint config files change.
+* `.github/workflows/codeql.yml` builds `arm64` C++ objects with `-DTETHERNET_BUILD_TESTS=OFF` so vendored `doctest` stays out of analysis, running on C++/CMake changes and Mondays at 06:30 UTC.
 * `.github/workflows/build.yml` runs manual dispatch builds across `macos-26`, `macos-15`, and `xcode-27`; `.github/workflows/bench.yml` runs `tethernet_bench` in `Release` manually on `macos-26`.
 * `.github/workflows/release.yml` builds stable `v*` tags excluding `v*-*` and invokes `update-tap.yml` using short-lived `mpv-builder-bot` installation tokens from `.github/actions/homebrew-tap-token`; `.github/workflows/pre-release.yml` publishes `v*-*` tags without touching the Homebrew tap.
 * Every external GitHub Action is pinned to a 40-character commit SHA with a trailing version comment. Weekly Dependabot PRs in `.github/dependabot.yml` provide the upgrade review channel because SHA-pinned actions do not emit Dependabot alerts; use merge commits rather than squash or rebase on Dependabot PRs so `GITHUB_TOKEN` keeps CodeQL SARIF write access.
@@ -231,5 +232,5 @@ ctest --test-dir build -R common.i18n --output-on-failure
     * Read `keyboardAccess Enabled` from `com.apple.universalaccess` via `SelfAccessibility.isFullKeyboardAccessOn` rather than `NSApp.isFullKeyboardAccessEnabled` or `AppleKeyboardUIMode`.
     * In `SidebarMainWindow.performKeyEquivalent`, exclude `[.capsLock, .shift, .control, .option, .command]` explicitly because arrow `keyDown` events always carry `.function`. Claim bare arrows when `!isFirstResponderEditableText`, and handle Return alongside row `.onKeyPress(.return)`.
     * Keep sidebar rows `.focusable(SelfAccessibility.isFullKeyboardAccessOn || isSelected)` with no container `.focusable()`, use `.menu` rather than `.segmented` for keyboard-operable pickers, and do not re-introduce self-driven focus rings such as `sidebarRingRow`, `@FocusState` focus mirroring, or external `AXUIElementSetAttributeValue` calls.
-25. **Required status checks on `main` enforce a PR-only workflow.** `strict_required_status_checks_policy` stays off so PR branches do not need constant rebases against `main`, and required check names must stay synchronized with matrix job names in `.github/workflows/tests.yml` whenever OS legs or build types change.
+25. **Required status checks on `main` enforce a PR-only workflow.** `strict_required_status_checks_policy` stays off so PR branches do not need constant rebases against `main`. Keep `Protect main` pointing at the stable gate checks (`Tests Gate`, `Lint Gate`, `CodeQL Gate`) rather than individual matrix leg names or raw `paths-ignore` workflow filters; skipping a matrix job or skipping a workflow entirely would otherwise leave required checks in `Expected` and block merges.
 26. **Tap repository rulesets stop direct pushes, not the minted installation token.** `update-tap.yml` mints short-lived `mpv-builder-bot` installation tokens scoped to `justsrc/homebrew-tap` with `contents:write` and `pull_requests:write`. Only the tap repository's branch ruleset rejects direct pushes with `GH013`, and `contents:write` still reaches tap tags and releases not covered by branch rules.
