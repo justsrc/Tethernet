@@ -130,7 +130,16 @@ No. Those requirements apply only to kernel extensions. Tethernet runs in user s
 
 ### HoRNDIS shows "Disabled Software" with no Allow button. Can I fix it?
 
-That message means macOS is blocking a third-party kernel extension, which the kext cannot override. Loading a kext on Apple Silicon requires booting into macOS Recovery and lowering the security policy. Tethernet replaces HoRNDIS without using a kernel extension.
+That message means macOS is blocking a third-party kernel extension, which the kext cannot override. Loading a kext on Apple Silicon requires booting into macOS Recovery and lowering the security policy. Tethernet replaces HoRNDIS without using a kernel extension:
+
+| Property | HoRNDIS | Tethernet |
+| --- | --- | --- |
+| Software model | Kernel extension | User-space program |
+| Apple Silicon | Requires Reduced Security in Recovery and a reboot | Runs under Full Security as an ordinary app |
+| SIP | Often requires weakening SIP | Leaves SIP enabled |
+| macOS upgrades | May stop loading until re-approved or rebuilt | Keeps working with no kext to re-approve |
+| Worst-case fault | Kernel panic | Process exits |
+| Upstream status | Latest release `9.2` is from August 2018; ["MacOS Sonoma not supported"](https://github.com/jwise/HoRNDIS/issues/169) remains open | Maintained |
 
 ### Does Tethernet work on Apple Silicon and Intel Macs?
 
