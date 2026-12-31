@@ -31,7 +31,7 @@ Jump to [Section 6](#6-build-test-and-lint-commands) for build, test, and lint c
 
 * `cmake/FindLibUSB.cmake` locates `include/libusb-1.0` via `pkg-config`, with Homebrew and `/usr/local` fallbacks, and links `IOKit`, `CoreFoundation`, and `Security`.
 * Unprivileged processes can call `libusb_open`, claim RNDIS interfaces, and exchange USB transfers. Only `feth` creation and `/dev/bpf*` access require root, so `tethernet-cli --list` stays unprivileged.
-* On macOS, `libusb_kernel_driver_active()` returning `1` indicates only an IOKit match rather than exclusive ownership. Attempt `libusb_claim_interface()` directly instead of skipping when `kernel_driver_active` is `1`; `AppleUserECMData` matches `0a/00/00` while claiming succeeds, whereas CDC-ACM `02/02/01` and HID `03/00/00` fail with `LIBUSB_ERROR_ACCESS`.
+* On macOS, `libusb_kernel_driver_active()` returning `1` indicates only an IOKit match rather than exclusive ownership. Attempt `libusb_claim_interface()` directly instead of skipping when `kernel_driver_active` is `1`; `AppleUserECMData` matches `0a/00/00` while claiming succeeds, whereas CDC-ACM `02/02/01` and HID `03/00/00` fail with `LIBUSB_ERROR_ACCESS`. Communication interfaces on `02/02/ff` match no built-in macOS driver.
 * Android USB tethering commonly uses wireless RNDIS descriptors at `e0/01/03` with `MaxPacketsPerMessage > 1`, randomizes the device MAC on every session, and phone-side `/proc/net/dev` `rx_errs` on `rndis0` can increment during valid traffic. Never persist the RNDIS MAC as a stable device identifier, and diagnose TX drops using Tethernet's own counters rather than phone-side `rx_errs`.
 
 ### 2.3 Darwin BPF
