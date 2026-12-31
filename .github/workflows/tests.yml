@@ -1,32 +1,33 @@
 # Tests: unit tests, the deployment-target floor, GUI assembly, ASan/UBSan/TSan,
 # and private-ABI drift monitoring.
 #
+# Scoping:
+#   - pull_request always runs a fast ubuntu-latest `scope` job
+#     (.github/scripts/ci-scope.py) and finishes with `Tests Gate`, so docs-only
+#     or unrelated PRs skip all macOS runners while still reporting the required
+#     status check to the Protect main ruleset without deadlocking merges.
+#   - push to main filters non-test/non-code paths directly with `paths-ignore`
+#     and uses `scope` so GUI-only or C++-only merges skip unaffected matrices.
+#   - schedule (weekly Monday 06:00 UTC) and workflow_dispatch run the full
+#     matrix unconditionally to catch silent runner, Homebrew libusb, Xcode, or
+#     xnu private-ABI drift.
+#
 # Split out of ci.yml. The five legacy jobs keep their steps and checks; later
 # additions are the ASan+UBSan job, the weekly schedule trigger, the
-# least-privilege permissions block, and the xcode-27 image legs. Deliberate
-# deviations from the ci.yml text, four in all: actions/checkout is pinned to a
-# full commit SHA with the release tag in a trailing comment (the repo-wide
-# convention, see .github/dependabot.yml); the select-newest Xcode steps filter
-# pre-release toolchains (beta and release candidate); the matrix os values
-# carry the current image labels (macos-15, macos-26, xcode-27); and the
-# abi-check grep evidence strings are English (this directory was translated
-# wholesale).
-# Triggers narrowed
-# from "push to main and swift-app branches + v* tags" to "push to main + PR +
-# manual + weekly schedule" because:
-# 1. tag pushes run release.yml, which builds and unit-tests on its own,
-#    though not the whole matrix (no Swift tests, sanitizers, abi-check, or
-#    the 13.3 floor) - so tag pushes are covered at release granularity;
-# 2. the swift-app branch is retired;
-# 3. the schedule covers the blind spot where the breakage is not your commit:
-#    runner images update silently (new macOS, new Xcode, which the gui job
-#    then auto-selects), brew installs the latest libusb every run, and xnu's
-#    private ABI drifts. This needs to surface before the next PR, not with it.
+# least-privilege permissions block, the xcode-27 image legs, and path scoping.
+# Deliberate deviations from the ci.yml text, four in all: actions/checkout is
+# pinned to a full commit SHA with the release tag in a trailing comment (the
+# repo-wide convention, see .github/dependabot.yml); the select-newest Xcode
+# steps filter pre-release toolchains (beta and release candidate); the matrix
+# os values carry the current image labels (macos-15, macos-26, xcode-27); and
+# the abi-check grep evidence strings are English (this directory was
+# translated wholesale).
 #
 # The project only compiles on macOS: the source uses Darwin BPF (net/bpf.h)
 # and xnu's private if_fake ABI directly, and CMakeLists fatals on non-Apple
 # platforms. GitHub's hosted macOS runners are real machines (Apple Silicon
-# VMs), so it just works.
+# VMs), so it just works. The `scope` and `gate` jobs run on `ubuntu-latest`
+# because path classification and job aggregation need no macOS toolchain.
 
 name: Tests
 
@@ -38,6 +39,26 @@ on:
     - cron: "0 6 * * 1"
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.markdownlint.jsonc'
+      - '.clang-format'
+      - '.clang-tidy'
+      - '**/.clang-tidy'
+      - 'LICENSE'
+      - '.gitignore'
+      - 'gui/.gitignore'
+      - '.github/dependabot.yml'
+      - '.github/actions/**'
+      - '.github/scripts/clang-format-diff.py'
+      - '.github/workflows/bench.yml'
+      - '.github/workflows/build.yml'
+      - '.github/workflows/codeql.yml'
+      - '.github/workflows/lint.yml'
+      - '.github/workflows/pre-release.yml'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/update-tap.yml'
   pull_request:
   workflow_dispatch:
 
@@ -55,6 +76,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    name: Determine scope
+    runs-on: ubuntu-latest
+    outputs:
+      cpp: ${{ steps.scope.outputs.cpp }}
+      sanitizers: ${{ steps.scope.outputs.sanitizers }}
+      abi: ${{ steps.scope.outputs.abi }}
+      gui: ${{ steps.scope.outputs.gui }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: scope
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] || [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            {
+              echo "cpp=true"
+              echo "sanitizers=true"
+              echo "abi=true"
+              echo "gui=true"
+              echo "reason=event:${GITHUB_EVENT_NAME}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 .github/scripts/ci-scope.py --workflow tests
+
   # ----------------------------------------------------------------------------
   # Main build plus unit tests.
   #
@@ -69,6 +123,8 @@ jobs:
   # ----------------------------------------------------------------------------
   build-test:
     name: ${{ matrix.os }} · ${{ matrix.build_type }}
+    needs: scope
+    if: needs.scope.outputs.cpp == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -145,6 +201,8 @@ jobs:
   # ----------------------------------------------------------------------------
   deployment-target:
     name: Compile for macOS 13.3
+    needs: scope
+    if: needs.scope.outputs.cpp == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -177,6 +235,8 @@ jobs:
   # ----------------------------------------------------------------------------
   gui:
     name: GUI · ${{ matrix.os }}
+    needs: scope
+    if: needs.scope.outputs.gui == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -251,6 +311,8 @@ jobs:
   # ----------------------------------------------------------------------------
   tsan:
     name: ThreadSanitizer
+    needs: scope
+    if: needs.scope.outputs.sanitizers == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -283,6 +345,8 @@ jobs:
   # ----------------------------------------------------------------------------
   asan-ubsan:
     name: ASan + UBSan
+    needs: scope
+    if: needs.scope.outputs.sanitizers == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -360,6 +424,8 @@ jobs:
   # ----------------------------------------------------------------------------
   abi-check:
     name: feth private-ABI check · ${{ matrix.os }}
+    needs: scope
+    if: needs.scope.outputs.abi == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -410,3 +476,59 @@ jobs:
             exit 1
           fi
           echo "✓ Confirmed a real feth creation: $(grep -m1 'created feth' abi.log)"
+
+  # ----------------------------------------------------------------------------
+  # Stable required-check aggregator for the Protect main ruleset.
+  # Skipped scoped jobs report as satisfied while still failing if `scope` or
+  # any active job fails or is cancelled.
+  # ----------------------------------------------------------------------------
+  gate:
+    name: Tests Gate
+    needs: [scope, build-test, deployment-target, gui, tsan, asan-ubsan, abi-check]
+    runs-on: ubuntu-latest
+    if: always() && !cancelled()
+    env:
+      SCOPE_RESULT: ${{ needs.scope.result }}
+      BUILD_TEST_RESULT: ${{ needs.build-test.result }}
+      DEPLOYMENT_TARGET_RESULT: ${{ needs.deployment-target.result }}
+      GUI_RESULT: ${{ needs.gui.result }}
+      TSAN_RESULT: ${{ needs.tsan.result }}
+      ASAN_UBSAN_RESULT: ${{ needs.asan-ubsan.result }}
+      ABI_CHECK_RESULT: ${{ needs.abi-check.result }}
+    steps:
+      - name: Verify scoped test results
+        run: |
+          {
+            echo "### Tests Gate"
+            echo ""
+            echo "| Job | Result |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          check_job() {
+            local name="$1"
+            local result="$2"
+            local allow_skip="$3"
+            echo "| ${name} | \`${result}\` |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "${result}" = "success" ]; then
+              return 0
+            fi
+            if [ "${allow_skip}" = "true" ] && [ "${result}" = "skipped" ]; then
+              return 0
+            fi
+            failed=1
+          }
+
+          check_job "Determine scope" "${SCOPE_RESULT}" "false"
+          check_job "build-test" "${BUILD_TEST_RESULT}" "true"
+          check_job "deployment-target" "${DEPLOYMENT_TARGET_RESULT}" "true"
+          check_job "gui" "${GUI_RESULT}" "true"
+          check_job "tsan" "${TSAN_RESULT}" "true"
+          check_job "asan-ubsan" "${ASAN_UBSAN_RESULT}" "true"
+          check_job "abi-check" "${ABI_CHECK_RESULT}" "true"
+
+          if [ "${failed}" -ne 0 ]; then
+            echo "::error::One or more required test jobs failed or did not complete."
+            exit 1
+          fi
