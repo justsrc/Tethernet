@@ -1,6 +1,14 @@
 # Lint: code formatting and static analysis.
 #
-# Two independent jobs:
+# Scoping:
+#   - pull_request runs a fast ubuntu-latest `scope` job
+#     (.github/scripts/ci-scope.py) and finishes with `Lint Gate`, so docs-only
+#     or GUI-Swift-only PRs skip macOS lint runners while still reporting the
+#     required status check to Protect main.
+#   - push to main triggers only when C++ sources, CMake files, lint configs,
+#     or lint workflow scripts change.
+#
+# Two lint jobs:
 # 1. clang-format: a hard gate, scoped to the lines the change touches.
 #    clang-format-diff.py (vendored under .github/scripts, LLVM's upstream
 #    script) reads the change's -U0 diff and checks only those hunks against
@@ -18,6 +26,21 @@ name: Lint
 on:
   push:
     branches: [main]
+    paths:
+      - '**/*.cc'
+      - '**/*.h'
+      - 'include/tethernet/common/messages.def'
+      - 'CMakeLists.txt'
+      - '**/CMakeLists.txt'
+      - 'cmake/**'
+      - 'src/version.cc.in'
+      - 'third_party/**'
+      - '.clang-format'
+      - '.clang-tidy'
+      - '**/.clang-tidy'
+      - '.github/scripts/clang-format-diff.py'
+      - '.github/scripts/ci-scope.py'
+      - '.github/workflows/lint.yml'
   pull_request:
   workflow_dispatch:
 
@@ -34,8 +57,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    name: Determine scope
+    runs-on: ubuntu-latest
+    outputs:
+      clang_format: ${{ steps.scope.outputs.clang_format }}
+      clang_tidy: ${{ steps.scope.outputs.clang_tidy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: scope
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] || [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            {
+              echo "clang_format=true"
+              echo "clang_tidy=true"
+              echo "reason=event:${GITHUB_EVENT_NAME}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 .github/scripts/ci-scope.py --workflow lint
+
   clang-format:
     name: clang-format
+    needs: scope
+    if: needs.scope.outputs.clang_format == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,20 +104,27 @@ jobs:
 
       - name: Determine the diff base
         id: base
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
-          # PRs diff against the base tip, pushes against the previous commit;
-          # a missing or all-zero sha (first push of a branch, manual dispatch
-          # on a single-commit checkout) degrades to HEAD~1.
-          base="${{ github.event.pull_request.base.sha }}"
-          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-            base="${{ github.event.before }}"
-          fi
-          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-            base=HEAD~1
-          fi
-          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-            # GitHub serves fetches of arbitrary advertised SHAs.
-            git fetch --no-tags --quiet origin "$base"
+          # On pull_request, checkout builds a synthetic merge commit whose
+          # HEAD^1 is the exact target tip used for the merge preview; fall back
+          # to base.sha, then push `before`, then HEAD~1 for manual dispatch.
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            base="$(git rev-parse HEAD^1)"
+          else
+            base="${PR_BASE_SHA}"
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+              base="${PUSH_BEFORE_SHA}"
+            fi
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+              base=HEAD~1
+            fi
+            if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              # GitHub serves fetches of arbitrary advertised SHAs.
+              git fetch --no-tags --quiet origin "$base"
+            fi
           fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
 
@@ -93,6 +154,8 @@ jobs:
 
   clang-tidy:
     name: clang-tidy
+    needs: scope
+    if: needs.scope.outputs.clang_tidy == 'true'
     runs-on: macos-26
     # The empty WarningsAsErrors in the repo's .clang-tidy is deliberate
     # (advisory semantics). Once the existing-warning count reaches zero, drop
@@ -132,3 +195,34 @@ jobs:
           name: tethernet-tidy-log
           path: tidy.log
           retention-days: 14
+
+  gate:
+    name: Lint Gate
+    needs: [scope, clang-format, clang-tidy]
+    runs-on: ubuntu-latest
+    if: always() && !cancelled()
+    env:
+      SCOPE_RESULT: ${{ needs.scope.result }}
+      CLANG_FORMAT_RESULT: ${{ needs.clang-format.result }}
+      CLANG_TIDY_RESULT: ${{ needs.clang-tidy.result }}
+    steps:
+      - name: Verify scoped lint results
+        run: |
+          {
+            echo "### Lint Gate"
+            echo ""
+            echo "| Job | Result | Mode |"
+            echo "|---|---|---|"
+            echo "| Determine scope | \`${SCOPE_RESULT}\` | required |"
+            echo "| clang-format | \`${CLANG_FORMAT_RESULT}\` | required when scoped |"
+            echo "| clang-tidy | \`${CLANG_TIDY_RESULT}\` | advisory |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${SCOPE_RESULT}" != "success" ]; then
+            echo "::error::Scope determination failed."
+            exit 1
+          fi
+          if [ "${CLANG_FORMAT_RESULT}" != "success" ] && [ "${CLANG_FORMAT_RESULT}" != "skipped" ]; then
+            echo "::error::clang-format failed or did not complete."
+            exit 1
+          fi

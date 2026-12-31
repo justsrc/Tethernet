@@ -28,15 +28,17 @@
 #   that would let the bot merge its own PR unreviewed, which is exactly what
 #   the SHA pinning below exists to prevent.
 #
-# pull_request runs on every PR, not only on workflow edits. The old
-# paths-filtered trigger was a cost decision (a many-minute C++ build per PR
-# push) taken when the alert list was empty. It is now the wrong trade: the
-# check's whole value is catching a defect BEFORE it lands, and the defects
-# worth catching live in src/, not in .github/workflows/. With the filter, a
-# pull_request run saw almost nothing, so "C++ analysis" could not be a
-# required status check without deadlocking PRs that never trigger it. macOS
-# minutes are free for public repos, so the cost is wall-clock on the PR, not
-# money.
+# Scoping on pull_request vs push:
+#   - Previously, removing paths filtering forced C++ analysis onto every PR
+#     (including docs-only and Swift-GUI-only PRs) because skipping the
+#     workflow left the required check in "Expected" and deadlocked merges.
+#   - Now pull_request always runs a fast ubuntu-latest `scope` job
+#     (.github/scripts/ci-scope.py) and finishes with `CodeQL Gate`. When C++,
+#     CMake, or codeql.yml changes, `C++ analysis` runs before merge; when only
+#     docs, tests/, or gui/ change, `C++ analysis` skips and `CodeQL Gate`
+#     passes without burning a macOS runner.
+#   - push to main filters directly via `paths:` to C++ and CMake sources, and
+#     schedule runs weekly on Mondays at 06:30 UTC.
 #
 # The concurrency group below is event-scoped (the tests.yml doctrine):
 # push-to-main, the Monday cron and pull_request runs sit in different groups
@@ -51,12 +53,21 @@ on:
     - cron: "30 6 * * 1"
   push:
     branches: [main]
+    paths:
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'benchmarks/**'
+      - 'third_party/CMakeLists.txt'
+      - '!include/**/.clang-tidy'
+      - '!src/**/.clang-tidy'
+      - '.github/scripts/ci-scope.py'
+      - '.github/workflows/codeql.yml'
   pull_request:
   workflow_dispatch:
 
 permissions:
-  # Uploading SARIF to Code Scanning requires write access.
-  security-events: write
   contents: read
 
 # Event-scoped group keyed like tests.yml's: github.event_name in the key keeps
@@ -70,9 +81,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    name: Determine scope
+    runs-on: ubuntu-latest
+    outputs:
+      codeql: ${{ steps.scope.outputs.codeql }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: scope
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] || [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            {
+              echo "codeql=true"
+              echo "reason=event:${GITHUB_EVENT_NAME}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 .github/scripts/ci-scope.py --workflow codeql
+
   analyze:
     name: C++ analysis
+    needs: scope
+    if: needs.scope.outputs.codeql == 'true'
     runs-on: macos-26
+    permissions:
+      # Uploading SARIF to Code Scanning requires write access.
+      security-events: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -178,3 +222,32 @@ jobs:
         with:
           category: "/language:cpp"
           upload: ${{ github.event_name == 'push' && github.event.head_commit.author.username == 'dependabot[bot]' && 'never' || 'always' }}
+
+  gate:
+    name: CodeQL Gate
+    needs: [scope, analyze]
+    runs-on: ubuntu-latest
+    if: always() && !cancelled()
+    env:
+      SCOPE_RESULT: ${{ needs.scope.result }}
+      ANALYZE_RESULT: ${{ needs.analyze.result }}
+    steps:
+      - name: Verify scoped CodeQL result
+        run: |
+          {
+            echo "### CodeQL Gate"
+            echo ""
+            echo "| Job | Result |"
+            echo "|---|---|"
+            echo "| Determine scope | \`${SCOPE_RESULT}\` |"
+            echo "| C++ analysis | \`${ANALYZE_RESULT}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${SCOPE_RESULT}" != "success" ]; then
+            echo "::error::Scope determination failed."
+            exit 1
+          fi
+          if [ "${ANALYZE_RESULT}" != "success" ] && [ "${ANALYZE_RESULT}" != "skipped" ]; then
+            echo "::error::C++ analysis failed or did not complete."
+            exit 1
+          fi
