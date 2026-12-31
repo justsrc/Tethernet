@@ -4,20 +4,23 @@ This document records how the Tethernet graphical interface is structured and wh
 
 ## 1. Process and trust model
 
-```text
-+---------------------------------------------------+         +-------------------------------------------+
-|  Tethernet.app, unprivileged user                 |         |  com.tethernet.helper, root               |
-|                                                   |   XPC   |                                           |
-|  - SwiftUI interface                              | ------> |  - holds the RNDIS session                |
-|  - prompts system auth dialog for a credential    |         |  - creates and destroys feth, opens BPF   |
-|  - polls snapshots on a timer to update the UI    | <------ |  - configures IP via ipconfig and route   |
-|  - never opens USB or network interfaces directly |         |  - re-checks the credential on every call |
-+---------------------------------------------------+         +-------------------------------------------+
-                                                                    ^
-                                                                    | started on demand via MachServices
-                                                              +-----+------+
-                                                              |  launchd   |
-                                                              +------------+
+```mermaid
+flowchart LR
+    App["`Tethernet.app, unprivileged user
+SwiftUI interface
+Prompts auth dialog
+Polls snapshots on timer
+No direct USB or net I/O`"]
+    Helper["`com.tethernet.helper, root
+Holds RNDIS session
+Creates feth and opens BPF
+Runs ipconfig and route
+Checks AuthorizationRef`"]
+    Launchd["launchd"]
+
+    App -->|"XPC + AuthorizationRef"| Helper
+    Helper -->|"JSON status, events, logs"| App
+    Launchd -->|"MachServices launch"| Helper
 ```
 
 The helper gains root from `launchd`, not from the user touching a password or fingerprint dialog. Any local process able to reach `com.tethernet.helper` can send XPC messages, so the helper authenticates callers on every privileged method by restoring and re-checking the externalized `AuthorizationRef` passed from `Tethernet.app`.

@@ -20,12 +20,12 @@ This document records the pre-implementation exploration that determined how to 
 
 `if_fake` interfaces are created via `SIOCIFCREATE` and `ifnet_attach` without registering an IOKit provider or `IONetworkInterface` node.
 
-```text
-IOKit IONetworkInterface: en0-en7, anpi0/1/3, vmenet0/1         <- no feth
-NetworkInterfaces.plist: feth appears 0 times
-ipconfig getiflist:      en4 en5 en6 bridge0 en0 en7              <- no feth without an active service
-SC dynamic store:        State:/Network/Interface/feth0/Link       <- present
-```
+| Interface check | Observed output | Visible `feth` |
+| --- | --- | --- |
+| `IOKit IONetworkInterface` | `en0-en7, anpi0/1/3, vmenet0/1` | No |
+| `NetworkInterfaces.plist` | `0` `feth` entries | No |
+| `ipconfig getiflist` | `en4 en5 en6 bridge0 en0 en7` | Only when configured |
+| `SC dynamic store` | `State:/Network/Interface/feth0/Link` | Present |
 
 Because `configd` dynamic store tracks routing-socket and KEV events, read-only link state is visible, while `SCNetworkInterface` enumeration cannot see `feth` because it scans IOKit.
 
@@ -47,17 +47,21 @@ When `ipconfig set feth0 DHCP` runs instead, `IPConfiguration` publishes `State:
 
 ## 4. Chosen architecture
 
-```text
-Tethernet.app, unprivileged user
-  | 1. calls C ABI for root-free work: preflight and USB device list
-  | 2. AuthorizationCopyRights -> system password prompt -> AuthorizationRef
-  | 3. AuthorizationMakeExternalForm -> 32-byte token
-  |
-  +-- XPC to com.tethernet.helper -->  com.tethernet.helper, root via launchd
-  |                                      | 4. AuthorizationCreateFromExternalForm
-  |                                      | 5. AuthorizationCopyRights without interactionAllowed
-  |                                      | 6. runs privileged feth, BPF, and ipconfig operations
-  +------------ result <-----------------+
+```mermaid
+sequenceDiagram
+    participant App as Tethernet.app, unprivileged user
+    participant Helper as com.tethernet.helper, root via launchd
+
+    Note over App: 1. C ABI preflight and USB device list without root
+    Note over App: 2. AuthorizationCopyRights password prompt
+    Note over App: 3. AuthorizationMakeExternalForm creates 32-byte token
+    App->>Helper: Privileged XPC request + 32-byte token
+    activate Helper
+    Note over Helper: 4. AuthorizationCreateFromExternalForm
+    Note over Helper: 5. AuthorizationCopyRights without interactionAllowed
+    Note over Helper: 6. Run feth, BPF, and ipconfig operations
+    Helper-->>App: Return operation result
+    deactivate Helper
 ```
 
 `launchd` starts `/Library/PrivilegedHelperTools/com.tethernet.helper` on demand via `MachServices` with no `KeepAlive`. Every privileged XPC request re-checks the user-confirmed `AuthorizationRef` rather than relying on code-signing certificates.

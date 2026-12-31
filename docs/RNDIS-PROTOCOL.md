@@ -133,16 +133,16 @@ Tethernet sets `DIRECTED | BROADCAST | ALL_MULTICAST | PROMISCUOUS`, `0x0000002D
 
 The host mirrors the three specification device states and adds transitional states:
 
-```text
-kUninitialized --Start() / INITIALIZE--> kInitializing --CMPLT + negotiated--> kInitialized
-      ^                                       |                                     |
-      |                               negotiation failed                   SET filter != 0
-      |                                       |                                     v
-      +-------------- HALT / disconnect ------+-------------------------- kDataInitialized
-                                                                                    |
-                                                                       SET filter=0 | Stop()
-                                                                                    v
-                                                                               kHalting
+```mermaid
+stateDiagram-v2
+    [*] --> kUninitialized
+    kUninitialized --> kInitializing : Start() / INITIALIZE_MSG
+    kInitializing --> kInitialized : INITIALIZE_CMPLT OK
+    kInitializing --> kUninitialized : Init failed / SendHalt()
+    kInitialized --> kDataInitialized : SET packet filter non-zero
+    kInitialized --> kUninitialized : OID or filter failed / SendHalt()
+    kDataInitialized --> kHalting : Stop()
+    kHalting --> kUninitialized : SET filter 0 then HALT_MSG
 ```
 
 State transitions defined by the specification:

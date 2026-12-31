@@ -120,17 +120,22 @@ Tethernet/
 
 Module dependencies flow strictly downward with no cycles:
 
-```text
-tn_common  (no internal dependencies)
-   ^
-tn_rndis, tn_net, tn_usb  -> depend on tn_common
-   ^
-tn_core  -> depends on common, rndis, net, usb
-   ^
-tethernet (built as tethernet-cli)  -> depends on tn_core, tn_version
-tn_capi (linked into libtethernet)  -> depends on tn_core, tn_version
-   ^
-gui (SwiftPM targets)  -> links libtethernet
+```mermaid
+flowchart TB
+    GUI["gui/ SwiftPM app and helper"] --> Lib["libtethernet.dylib"]
+    Lib --> CAPI["tn_capi, extern C boundary"]
+    CAPI --> Core["tn_core, bridge and Runtime"]
+    CLI["tethernet-cli, target tethernet"] --> Core
+    CLI --> Ver["tn_version"]
+    CAPI --> Ver
+    Core --> USB["tn_usb"]
+    Core --> Net["tn_net"]
+    Core --> RNDIS["tn_rndis"]
+    Core --> Common["tn_common"]
+    USB --> RNDIS
+    USB --> Common
+    Net --> Common
+    RNDIS --> Common
 ```
 
 Swift cannot import C++ interfaces that use `std::expected`, `std::span`, or abstract base classes, so `libtethernet` hides all C++ symbols and exports only `_tn_*` via `cmake/tethernet_exports.txt`.

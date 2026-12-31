@@ -33,63 +33,71 @@ Four trade-offs apply. Creating `feth` pairs and opening `/dev/bpf*` requires ro
 
 ## 2. Overall architecture
 
-```text
-┌────────────────────────────── macOS kernel ───────────────────────────────┐
-│                                                                           │
-│   IP stack / routing / DHCP client                                        │
-│        │                                                                  │
-│        ▼                                                                  │
-│   ┌─────────┐    if_fake peer pair    ┌─────────┐                         │
-│   │  feth0  │ ◄─────────────────────► │  feth1  │                         │
-│   │ system  │                         │ driver  │                         │
-│   └─────────┘                         └────┬────┘                         │
-│    IP + routes                             │ BPF, single descriptor       │
-│    MAC = device permanent address          │ for both receive and send    │
-└────────────────────────────────────────────┼──────────────────────────────┘
-                                             │ read() / write() raw Ethernet frames
-┌────────────────────────────────────────────┼──────────────────────────────┐
-│   Tethernet user space                     ▼                              │
-│                                                                           │
-│   ┌────────── core::Bridge, 3 data-path threads ──────────────────────┐   │
-│   │ TX: BPF batch read -> coalesce RNDIS_PACKET_MSG -> async bulk OUT │   │
-│   │ RX: bulk IN callback -> split -> FrameRing -> batched BPF write   │   │
-│   └────────────────────────────────┬──────────────────────────────────┘   │
-│                                    │                                      │
-│   ┌────────── rndis::StateMachine, Runtime control thread ────────────┐   │
-│   │ INITIALIZE / QUERY / SET / KEEPALIVE / RESET / INDICATE_STATUS /  │   │
-│   │ HALT                                                              │   │
-│   └────────────────────┬──────────────────────────────────────────────┘   │
-│                        │                                                  │
-│   ┌────────────────────┴─── usb::Device and DataChannel (libusb) ─────┐   │
-│   │ control:      SEND_ENCAPSULATED_COMMAND /                         │   │
-│   │               GET_ENCAPSULATED_RESPONSE                           │   │
-│   │ notification: interrupt IN (RESPONSE_AVAILABLE)                   │   │
-│   │ data:         bulk IN / bulk OUT (async, pooled)                  │   │
-│   └────────────────────────┬──────────────────────────────────────────┘   │
-└────────────────────────────┼──────────────────────────────────────────────┘
-                             │ USB
-                      ┌──────┴───────┐
-                      │ RNDIS device │
-                      └──────────────┘
+```mermaid
+flowchart TB
+    subgraph Kernel["macOS kernel"]
+        IP["IP stack, routing, DHCP client"]
+        F0["`feth0, system side
+IP, routes, permanent MAC`"]
+        F1["`feth1, driver side
+single BPF descriptor`"]
+        IP <--> F0
+        F0 <-->|"if_fake peer pair"| F1
+    end
+
+    subgraph UserSpace["Tethernet user space"]
+        Bridge["`core::Bridge, data path
+TX: BPF batch read
+pack frames as
+RNDIS_PACKET_MSG
+async bulk OUT
+RX: bulk IN callback
+split via FrameRing
+batched BPF write`"]
+        SM["`rndis::StateMachine
+Runtime control thread
+INITIALIZE, QUERY, SET
+KEEPALIVE, RESET
+INDICATE_STATUS, HALT`"]
+        USB["`usb::Device and DataChannel
+via libusb
+Control EP0:
+SEND_ENCAPSULATED_COMMAND
+GET_ENCAPSULATED_RESPONSE
+Interrupt IN:
+RESPONSE_AVAILABLE
+Bulk: async IN and OUT pool`"]
+
+        Bridge <-->|"bulk IN and async bulk OUT"| USB
+        SM <-->|"control and interrupt"| USB
+    end
+
+    Dev["RNDIS device"]
+
+    F1 <-->|"BPF read and batched write"| Bridge
+    USB <-->|"USB"| Dev
 ```
 
 ### Modules and dependency direction
 
 Dependencies flow strictly in one direction without reverse edges or cycles:
 
-```text
-tn_common  <- errors, logging, byte order, lock-free queues, statistics, QoS
-   ^
-tn_rndis   <- common; wire format and state machine, pure logic with no I/O
-tn_net     <- common; feth lifetime and BPF link
-tn_usb     <- common, rndis; libusb wrapper
-   ^
-tn_core    <- all of the above; data-path bridge and runtime orchestration
-   ^
-tethernet-cli <- core; command-line executable
-tn_capi       <- core; extern "C" boundary packaged into libtethernet.dylib
-   ^
-gui/          <- libtethernet.dylib; SwiftUI app and privileged LaunchDaemon
+```mermaid
+flowchart TB
+    GUI["gui/ SwiftPM app and LaunchDaemon"] --> Lib["libtethernet.dylib"]
+    Lib --> CAPI["tn_capi, extern C boundary"]
+    CAPI --> Core["tn_core, data-path bridge and Runtime"]
+    CLI["tethernet-cli executable"] --> Core
+    CLI --> Ver["tn_version"]
+    CAPI --> Ver
+    Core --> USB["tn_usb, libusb wrapper"]
+    Core --> Net["tn_net, feth and BPF link"]
+    Core --> RNDIS["tn_rndis, RNDIS codec and state machine"]
+    Core --> Common["tn_common, errors, logging, SPSC ring, QoS"]
+    USB --> RNDIS
+    USB --> Common
+    Net --> Common
+    RNDIS --> Common
 ```
 
 Keeping `tn_rndis` free of real I/O lets tests exercise the entire RNDIS encoder, decoder, and state machine offline without a USB device or root privileges. For that reason `ControlChannel` lives in `tn_rndis` and `tn_usb` implements it.
